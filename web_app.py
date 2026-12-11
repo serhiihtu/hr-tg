@@ -191,6 +191,37 @@ def msg_redirect(text: str) -> RedirectResponse:
     return RedirectResponse("/?msg=" + quote_plus(text), status_code=303)
 
 
+# Скрипт «Вибрати всі» для списків картинок і чатів (звичайний рядок, не f-рядок)
+SELECT_ALL_JS = """<script>
+(function () {
+  function boxes(name) {
+    return Array.prototype.slice.call(document.querySelectorAll('input[type="checkbox"][name="' + name + '"]'));
+  }
+  function sync(name) {
+    var master = document.getElementById('all_' + name);
+    if (!master) return;
+    var b = boxes(name);
+    var n = b.filter(function (x) { return x.checked; }).length;
+    master.checked = b.length > 0 && n === b.length;
+    master.indeterminate = n > 0 && n < b.length;
+    var cnt = document.getElementById('cnt_' + name);
+    if (cnt) cnt.textContent = '(' + n + ' / ' + b.length + ')';
+  }
+  ['posts', 'chats'].forEach(function (name) {
+    var master = document.getElementById('all_' + name);
+    if (master) {
+      master.addEventListener('change', function () {
+        boxes(name).forEach(function (x) { x.checked = master.checked; });
+        sync(name);
+      });
+    }
+    boxes(name).forEach(function (x) { x.addEventListener('change', function () { sync(name); }); });
+    sync(name);
+  });
+})();
+</script>"""
+
+
 @app.get("/health")
 async def health():
     return JSONResponse({"status": "ok"})
@@ -510,11 +541,17 @@ async def main_page(request: Request, msg: str = ""):
     <form id="actionForm" method="post" action="/send_or_schedule">
         <div class="two-col">
             <div class="box">
-                <h3 style="margin-top:0;">🖼 1. Обери картинки</h3>
+                <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+                    <h3 style="margin:0;">🖼 1. Обери картинки</h3>
+                    <label style="font-size:13px;color:#cbd5e1;"><input type="checkbox" id="all_posts" style="transform:scale(1.2);"> Вибрати всі <span id="cnt_posts" style="color:#94a3b8;"></span></label>
+                </div>
                 {"".join(post_cards) if post_cards else "<p style='color:#94a3b8;'>Картинок поки немає.</p>"}
             </div>
             <div class="box">
-                <h3 style="margin-top:0;">💬 2. Обери чати</h3>
+                <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+                    <h3 style="margin:0;">💬 2. Обери чати</h3>
+                    <label style="font-size:13px;color:#cbd5e1;"><input type="checkbox" id="all_chats" style="transform:scale(1.2);"> Вибрати всі <span id="cnt_chats" style="color:#94a3b8;"></span></label>
+                </div>
                 {"".join(chat_cards) if chat_cards else "<p style='color:#94a3b8;'>Чатів поки немає.</p>"}
             </div>
         </div>
@@ -553,6 +590,7 @@ async def main_page(request: Request, msg: str = ""):
         <h3 style="margin-top:0;">🕒 Розклад</h3>
         {"".join(job_items) if job_items else "<p style='color:#94a3b8;'>Поки порожньо.</p>"}
     </div>
+    {SELECT_ALL_JS}
     """, uid=uid, active="main")
 
 
