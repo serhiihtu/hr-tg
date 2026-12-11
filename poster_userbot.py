@@ -7,11 +7,16 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import GetMessagesReactionsRequest
 
+import schedule_rules
+
+
 load_dotenv()
+
 
 API_ID_RAW = os.getenv("TG_API_ID", "").strip()
 API_HASH = os.getenv("TG_API_HASH", "").strip()
 SESSION_STRING = os.getenv("TG_SESSION_STRING", "").strip()
+
 
 CHATS_FILE = "chats.json"
 LABELS_FILE = "chat_labels.json"
@@ -71,7 +76,7 @@ def save_chat_title(chat_ref, title: str, manual: bool = False):
     save_json(LABELS_FILE, labels)
 
 
-def load_user_catalog(user_id: int) -> list[dict]:
+def load_user_catalog(user_id: int):
     p = f"catalog_{user_id}.json"
     if os.path.exists(p):
         return load_json(p, [])
@@ -113,12 +118,28 @@ def parse_chat_ref(raw):
     return s
 
 
+async def refresh_dialogs(client: TelegramClient):
+    """Наповнює кеш чатів акаунта. Без цього після перезапуску групи за числовим ID не знаходяться."""
+    try:
+        await client.get_dialogs()
+    except Exception as e:
+        print(f"[dialogs] Не вдалося завантажити список чатів: {type(e).__name__}: {e}", flush=True)
+
+
+async def get_entity_safe(client: TelegramClient, peer):
+    try:
+        return await client.get_entity(peer)
+    except Exception:
+        await refresh_dialogs(client)  # одна повторна спроба після оновлення кешу
+        return await client.get_entity(peer)
+
+
 async def sync_chats_from_tg(client: TelegramClient, owner_user_id: int):
     chats = load_json(CHATS_FILE, [])
     updated = 0
     for c in chats:
         try:
-            entity = await client.get_entity(parse_chat_ref(c))
+            entity = await get_entity_safe(client, parse_chat_ref(c))
             title = (
                 getattr(entity, "title", None)
                 or getattr(entity, "username", None)
@@ -128,7 +149,7 @@ async def sync_chats_from_tg(client: TelegramClient, owner_user_id: int):
             save_chat_title(c, str(title), manual=False)
             updated += 1
         except Exception as e:
-            print(f"[sync_chats] Не вдалося отримати назву чату {c}: {e}", flush=True)
+            print(f"[sync_chats] Не вдалося отримати назву чату {c}: {type(e).__name__}: {e}", flush=True)
     write_result(f"Оновлено назв чатів: <strong>{updated}</strong>")
 
 
@@ -148,6 +169,7 @@ async def send_selected(client: TelegramClient, owner_user_id: int, chat_refs: l
 
     ok_count = 0
     fail_count = 0
+    errors = []  # короткі причини помилок для звіту в панелі
     sent_records = load_json("sent_messages.json", [])
     if not isinstance(sent_records, list):
         sent_records = []
@@ -155,10 +177,11 @@ async def send_selected(client: TelegramClient, owner_user_id: int, chat_refs: l
     for c_ref in target_chats:
         peer = parse_chat_ref(c_ref)
         try:
-            entity = await client.get_entity(peer)
+            entity = await get_entity_safe(client, peer)
         except Exception as e:
-            print(f"[send] Помилка доступу до чату {c_ref}: {e}", flush=True)
+            print(f"[send] Помилка доступу до чату {c_ref}: {type(e).__name__}: {e}", flush=True)
             fail_count += len(selected_posts)
+            errors.append(f"{get_chat_title(c_ref)}: {type(e).__name__}")
             continue
 
         for post in selected_posts:
@@ -182,8 +205,9 @@ async def send_selected(client: TelegramClient, owner_user_id: int, chat_refs: l
                 })
                 await asyncio.sleep(1.2)
             except Exception as e:
-                print(f"[send] Не вдалося надіслати '{pid}' у {c_ref}: {e}", flush=True)
+                print(f"[send] Не вдалося надіслати '{pid}' у {c_ref}: {type(e).__name__}: {e}", flush=True)
                 fail_count += 1
+                errors.append(f"{get_chat_title(c_ref)}: {type(e).__name__}")
 
     save_json("sent_messages.json", sent_records[-200:])
     append_history(owner_user_id, ok_count, fail_count, len(selected_posts), len(target_chats))
@@ -192,6 +216,9 @@ async def send_selected(client: TelegramClient, owner_user_id: int, chat_refs: l
         f"Відправлено: <strong>{ok_count}</strong>, помилок: <strong>{fail_count}</strong> "
         f"(постів: {len(selected_posts)}, чатів: {len(target_chats)})."
     )
+    if errors:
+        uniq = list(dict.fromkeys(errors))[:8]
+        summary += "<br>Причини помилок: " + "; ".join(esc_html(x) for x in uniq)
     print(f"[send_selected] {summary}", flush=True)
     write_result(summary, {"ok": ok_count, "fail": fail_count})
 
@@ -218,7 +245,7 @@ async def collect_stats_report(client: TelegramClient, owner_user_id: int):
         views_str = "—"
         react_count = 0
         try:
-            entity = await client.get_entity(parse_chat_ref(c_ref))
+            entity = await get_entity_safe(client, parse_chat_ref(c_ref))
             msgs = await client.get_messages(entity, ids=[int(msg_id)])
             m = msgs[0] if msgs else None
             if m:
@@ -239,9 +266,9 @@ async def collect_stats_report(client: TelegramClient, owner_user_id: int):
                                     react_count += int(getattr(r, "count", 0) or 0)
                     except Exception:
                         pass
-                total_reactions += react_count
+            total_reactions += react_count
         except Exception as e:
-            print(f"[report] Помилка збору метрик для {cname} ({msg_id}): {e}", flush=True)
+            print(f"[report] Помилка збору метрик для {cname} ({msg_id}): {type(e).__name__}: {e}", flush=True)
 
         lines.append(
             f"• <strong>{esc_html(cname)}</strong> — <code>{esc_html(pid)}</code>: "
@@ -282,31 +309,22 @@ async def process_queue(client: TelegramClient):
             await collect_stats_report(client, owner_user_id=owner_id)
 
 
-async def process_schedule(client: TelegramClient, fired_minutes: set[str]):
-    now = datetime.now()
-    hhmm = now.strftime("%H:%M")
-    key = f"{now.strftime('%Y-%m-%d')} {hhmm}"
-    if key in fired_minutes:
-        return
-
+async def process_schedule(client: TelegramClient, now=None):
+    """Розклад за днями тижня / датою / щодня, час за Києвом (див. schedule_rules.py)."""
     jobs = load_json(SCHEDULE_FILE, [])
     if not isinstance(jobs, list) or not jobs:
         return
 
-    fired_minutes.add(key)
-    for job in jobs:
-        if not isinstance(job, dict):
-            continue
-        if job.get("enabled", True) is False:
-            continue
-        if str(job.get("time", "")).strip() == hhmm:
-            owner_id = int(job.get("owner_user_id") or 0)
-            await send_selected(
-                client,
-                owner_user_id=owner_id,
-                chat_refs=job.get("chats", []),
-                post_ids=job.get("posts", []),
-            )
+    for job, key in schedule_rules.due_jobs([j for j in jobs if isinstance(j, dict)], now):
+        schedule_rules.mark_done(job, key)  # позначаємо ДО відправки, щоб не було дублів
+        owner_id = int(job.get("owner_user_id") or 0)
+        print(f"[schedule] Запуск: {schedule_rules.describe(job)} ({key})", flush=True)
+        await send_selected(
+            client,
+            owner_user_id=owner_id,
+            chat_refs=job.get("chats", []),
+            post_ids=job.get("posts", []),
+        )
 
 
 async def main():
@@ -315,15 +333,17 @@ async def main():
 
     client = TelegramClient(StringSession(SESSION_STRING), int(API_ID_RAW), API_HASH)
     await client.start()
-    print("[poster_userbot] Запущено та підключено до Telegram.", flush=True)
+    me = await client.get_me()
+    print(f"[poster_userbot] Запущено та підключено до Telegram як: {getattr(me, 'first_name', '')} "
+          f"@{getattr(me, 'username', None)} (id {getattr(me, 'id', '?')})", flush=True)
+    await refresh_dialogs(client)
 
-    fired_minutes: set[str] = set()
     while True:
         try:
             await process_queue(client)
-            await process_schedule(client, fired_minutes)
+            await process_schedule(client)
         except Exception as e:
-            print(f"[poster_userbot] Помилка в циклі: {e}", flush=True)
+            print(f"[poster_userbot] Помилка в циклі: {type(e).__name__}: {e}", flush=True)
         await asyncio.sleep(2)
 
 

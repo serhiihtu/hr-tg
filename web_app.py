@@ -12,12 +12,44 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Form, UploadFile, File
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
 
+import schedule_rules
+
 
 load_dotenv()
 
 
 ACCESS_PASSWORD = os.getenv("BOT_ACCESS_PASSWORD", "1234")
 SESSION_SECRET = os.getenv("WEB_SECRET", ACCESS_PASSWORD + "_hr_simple_secret")
+
+
+def _parse_users() -> dict:
+    """ALLOWED_IDS="111,222"            - ці ID заходять із загальним паролем BOT_ACCESS_PASSWORD
+    WEB_USERS="111:пароль1,222:пароль2" - особисті паролі (ID автоматично дозволені)
+    Якщо обидві змінні порожні, вхід відкритий для будь-якого ID (як раніше)."""
+    users = {}
+    for part in os.getenv("WEB_USERS", "").split(","):
+        if ":" in part:
+            uid, pw = part.split(":", 1)
+            if uid.strip().isdigit() and pw.strip():
+                users[int(uid)] = pw.strip()
+    for x in os.getenv("ALLOWED_IDS", "").split(","):
+        if x.strip().isdigit():
+            users.setdefault(int(x), None)
+    return users
+
+
+USERS = _parse_users()
+
+
+def is_allowed(uid: int) -> bool:
+    return not USERS or uid in USERS
+
+
+def password_ok(uid: int, password: str) -> bool:
+    if not is_allowed(uid):
+        return False
+    expected = (USERS.get(uid) if USERS else None) or ACCESS_PASSWORD
+    return hmac.compare_digest(password.strip().encode("utf-8"), expected.encode("utf-8"))
 
 
 CHATS_FILE = "chats.json"
@@ -60,7 +92,7 @@ def parse_cookie_user(request: Request) -> int | None:
     if not uid_str.isdigit():
         return None
     expected = make_cookie_token(int(uid_str)).split(":", 1)[1]
-    if hmac.compare_digest(sig, expected):
+    if hmac.compare_digest(sig, expected) and is_allowed(int(uid_str)):
         return int(uid_str)
     return None
 
@@ -81,15 +113,15 @@ def user_catalog_path(user_id: int) -> str:
     return p
 
 
-def load_catalog(user_id: int) -> list[dict]:
+def load_catalog(user_id: int):
     return load_json(user_catalog_path(user_id), [])
 
 
-def save_catalog(user_id: int, items: list[dict]):
+def save_catalog(user_id: int, items):
     save_json(user_catalog_path(user_id), items)
 
 
-def make_unique_post_id(title: str, existing_ids: set[str]) -> str:
+def make_unique_post_id(title: str, existing_ids: set) -> str:
     clean = re.sub(r"\s+", " ", (title or "").strip())
     if not clean:
         clean = f"Пост {datetime.now().strftime('%H:%M:%S')}"
@@ -142,22 +174,17 @@ def esc(val) -> str:
 
 
 def normalize_chat_id(raw: str):
-    """-5514894896 -> -1005514894896; t.me/name -> @name.
+    """@username або t.me/name -> @name; числовий ID зберігається як є.
     Запрошувальні посилання t.me/+... не підтримуються."""
     s = (raw or "").strip()
     if not s:
         raise ValueError("Порожній ID")
-    m = re.fullmatch(r"(?:https?://)?(?:t\.me/|telegram\.me/)?@?([A-Za-z][A-Za-z0-9_]{3,31})", s)
-    if m and not s.lstrip("-").isdigit():
-        return "@" + m.group(1)
     if re.fullmatch(r"-?\d+", s):
-        digits = s.lstrip("-")
-        if s.startswith("-100"):
-            return int(s)
-        if s.startswith("-") and len(digits) >= 10:  # довгий від'ємний ID без -100: супергрупа
-            return int("-100" + digits)
         return int(s)
-    raise ValueError("Невірний ID. Приклад: -1001234567890 або @username")
+    m = re.fullmatch(r"(?:https?://)?(?:t\.me/|telegram\.me/)?@?([A-Za-z][A-Za-z0-9_]{3,31})", s)
+    if m:
+        return "@" + m.group(1)
+    raise ValueError("Невірний ID. Приклад: -5514894896, -1001234567890 або @username")
 
 
 def msg_redirect(text: str) -> RedirectResponse:
@@ -256,7 +283,7 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         border-radius: 8px;
         flex-shrink: 0;
     }}
-    input[type="text"], input[type="time"], input[type="password"], input[type="number"] {{
+    input[type="text"], input[type="time"], input[type="date"], input[type="password"], input[type="number"] {{
         width: 100%;
         box-sizing: border-box;
         padding: 9px 11px;
@@ -265,6 +292,7 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         background: #0f172a;
         color: #f1f5f9;
         font-size: 14px;
+        color-scheme: dark;
     }}
     .btn {{
         border: none;
@@ -344,8 +372,8 @@ async def login_page(err: str = ""):
 
 @app.post("/login")
 async def login_submit(user_id: int = Form(...), password: str = Form(...)):
-    if password.strip() != ACCESS_PASSWORD:
-        return RedirectResponse("/login?err=Невірний+пароль", status_code=303)
+    if not password_ok(user_id, password):
+        return RedirectResponse("/login?err=Невірний+ID+або+пароль", status_code=303)
     user_catalog_path(user_id)
     resp = RedirectResponse("/", status_code=303)
     resp.set_cookie("hr_auth", make_cookie_token(user_id), httponly=True, max_age=60 * 60 * 24 * 30)
@@ -434,7 +462,7 @@ async def main_page(request: Request, msg: str = ""):
         job_items.append(f"""
         <div class="sched-row">
             <div>
-                <strong>⏰ {esc(j.get("time"))}</strong> →
+                <strong>⏰ {esc(schedule_rules.describe(j))}</strong> →
                 <span>Пости: <strong>{esc(p_names)}</strong></span> ·
                 <span>Чати: <strong>{esc(c_names)}</strong></span>
             </div>
@@ -493,16 +521,36 @@ async def main_page(request: Request, msg: str = ""):
 
         <div class="box">
             <h3 style="margin-top:0;">⚡ 3. Відправити одразу або поставити в розклад</h3>
-            <div class="row">
+            <div class="row" style="margin-bottom:12px;">
                 <button class="btn btn-green" type="submit" name="mode" value="now">🚀 Відправити зараз</button>
-                <span style="color:#94a3b8;">або за розкладом на час:</span>
-                <input type="time" name="time_str" value="10:00" style="width:140px;">
-                <button class="btn" type="submit" name="mode" value="schedule">🕒 Зберегти в розклад</button>
+            </div>
+            <div style="border-top:1px solid #334155;padding-top:12px;">
+                <div style="color:#94a3b8;margin-bottom:8px;">Розклад (час за Києвом):</div>
+                <div class="row" style="margin-bottom:8px;">
+                    <label><input type="radio" name="sched_mode" value="daily" checked> Щодня</label>
+                    <label><input type="radio" name="sched_mode" value="days"> У вибрані дні тижня</label>
+                    <label><input type="radio" name="sched_mode" value="date"> У конкретну дату</label>
+                </div>
+                <div class="row" style="margin-bottom:8px;">
+                    <label><input type="checkbox" name="days" value="0"> Пн</label>
+                    <label><input type="checkbox" name="days" value="1"> Вт</label>
+                    <label><input type="checkbox" name="days" value="2"> Ср</label>
+                    <label><input type="checkbox" name="days" value="3"> Чт</label>
+                    <label><input type="checkbox" name="days" value="4"> Пт</label>
+                    <label><input type="checkbox" name="days" value="5"> Сб</label>
+                    <label><input type="checkbox" name="days" value="6"> Нд</label>
+                </div>
+                <div class="row">
+                    <label>Дата: <input type="date" name="date_str" style="width:170px;"></label>
+                    <label>Час: <input type="time" name="time_str" value="10:00" style="width:140px;"></label>
+                    <button class="btn" type="submit" name="mode" value="schedule">🕒 Зберегти в розклад</button>
+                </div>
             </div>
         </div>
     </form>
 
-    <div class=   <h3 style="margin-top:0;">🕒 Розклад</h3>
+    <div class="box">
+        <h3 style="margin-top:0;">🕒 Розклад</h3>
         {"".join(job_items) if job_items else "<p style='color:#94a3b8;'>Поки порожньо.</p>"}
     </div>
     """, uid=uid, active="main")
@@ -735,7 +783,10 @@ async def chat_sync(request: Request):
 async def send_or_schedule(
     request: Request,
     mode: str = Form("now"),
+    sched_mode: str = Form("daily"),
     time_str: str = Form("10:00"),
+    date_str: str = Form(""),
+    days: List[str] = Form([]),
     posts: List[str] = Form([]),
     chats: List[str] = Form([]),
 ):
@@ -749,17 +800,14 @@ async def send_or_schedule(
         push_command("send_custom", owner_user_id=uid, extra={"chats": chats, "posts": posts})
         return RedirectResponse("/?msg=Відправку+запущено", status_code=303)
 
-    clean_time = (time_str or "10:00").strip() or "10:00"
+    try:
+        job = schedule_rules.build_job(uid, sched_mode, time_str, days, date_str, posts, chats)
+    except ValueError as e:
+        return msg_redirect(str(e))
     jobs = load_json(SCHEDULE_FILE, [])
-    jobs.append({
-        "owner_user_id": uid,
-        "time": clean_time,
-        "chats": chats,
-        "posts": posts,
-        "enabled": True,
-    })
+    jobs.append(job)
     save_json(SCHEDULE_FILE, jobs)
-    return RedirectResponse("/?msg=Додано+в+розклад", status_code=303)
+    return msg_redirect("Додано в розклад: " + schedule_rules.describe(job))
 
 
 @app.post("/schedule/delete")
