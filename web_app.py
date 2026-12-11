@@ -1,10 +1,7 @@
-import asyncio
 import hashlib
 import hmac
 import os
 import re
-import time
-import traceback
 from datetime import datetime
 from typing import List
 from urllib.parse import quote_plus
@@ -13,9 +10,8 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Form, UploadFile, File
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
 
-import accounts
 import schedule_rules
-import supabase_store as store
+import supabase_store
 
 
 load_dotenv()
@@ -23,136 +19,78 @@ load_dotenv()
 
 ACCESS_PASSWORD = os.getenv("BOT_ACCESS_PASSWORD", "1234")
 SESSION_SECRET = os.getenv("WEB_SECRET", ACCESS_PASSWORD + "_hr_simple_secret")
+DEFAULT_UID = 1
+
+ACCOUNTS = [
+    ("acc_1", "Акаунт 1"),
+    ("acc_2", "Акаунт 2"),
+]
+ACCOUNT_TITLES = dict(ACCOUNTS)
 
 
-def _owner_id() -> int:
-    """Номер робочого простору (під ним зберігаються картинки й розклад). Для збереження наявних даних
-    вкажіть тут той самий ID, під яким ви раніше заходили (змінна WEB_OWNER_ID)."""
-    raw = (os.getenv("WEB_OWNER_ID") or "1").strip()
-    return int(raw) if raw.isdigit() else 1
+def normalize_account(raw: str | None) -> str:
+    val = (raw or "").strip()
+    return val if val in ACCOUNT_TITLES else "acc_1"
 
 
-def _parse_passwords() -> dict:
-    """{пароль: номер робочого простору}.
-    BOT_ACCESS_PASSWORD         -> простір WEB_OWNER_ID (основний пароль)
-    WEB_PASSWORDS="пароль2:5"   -> необов'язково: додаткові паролі з окремими просторами (картинки не спільні)"""
-    spaces = {}
-    for part in os.getenv("WEB_PASSWORDS", "").split(","):
-        if ":" in part:
-            pw, wid = part.rsplit(":", 1)
-            if pw.strip() and wid.strip().isdigit():
-                spaces[pw.strip()] = int(wid)
-    if ACCESS_PASSWORD:
-        spaces[ACCESS_PASSWORD] = _owner_id()
-    return spaces
+def account_label(raw: str | None) -> str:
+    return ACCOUNT_TITLES.get(normalize_account(raw), "Акаунт 1")
 
 
-PASSWORDS = _parse_passwords()
-VALID_SPACES = set(PASSWORDS.values())
+def password_ok(password: str) -> bool:
+    return hmac.compare_digest(password.strip().encode("utf-8"), ACCESS_PASSWORD.encode("utf-8"))
 
 
-def is_allowed(uid: int) -> bool:
-    return uid in VALID_SPACES
-
-
-def workspace_for_password(password: str):
-    """Номер простору за паролем або None. Усі паролі перевіряються без раннього виходу."""
-    pw = (password or "").strip().encode("utf-8")
-    found = None
-    for known, wid in PASSWORDS.items():
-        if hmac.compare_digest(pw, known.encode("utf-8")):
-            found = wid
-    return found
-
-
-# Захист від підбору пароля: після MAX_FAILS помилок з однієї адреси вхід блокується на LOCK_SEC секунд
-MAX_FAILS = 5
-LOCK_SEC = 300
-_FAILS = {}  # ip -> (кількість помилок, час першої)
-
-
-def client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "?"
-
-
-def is_locked(ip: str) -> bool:
-    rec = _FAILS.get(ip)
-    if not rec:
-        return False
-    count, first = rec
-    if time.time() - first > LOCK_SEC:
-        _FAILS.pop(ip, None)
-        return False
-    return count >= MAX_FAILS
-
-
-def register_fail(ip: str):
-    count, first = _FAILS.get(ip, (0, time.time()))
-    if time.time() - first > LOCK_SEC:
-        count, first = 0, time.time()
-    _FAILS[ip] = (count + 1, first)
-
-
-CHATS_FILE = "chats.json"
-LABELS_FILE = "chat_labels.json"
-SCHEDULE_FILE = "schedule_jobs.json"
-HISTORY_FILE = "send_history.json"
-QUEUE_FILE = "command_queue.json"
-RESULT_FILE = "bot_result.json"
+KEY_CHATS = "chats"
+KEY_LABELS = "chat_labels"
+KEY_SCHEDULE = "schedule_jobs"
+KEY_HISTORY = "send_history"
+KEY_QUEUE = "command_queue"
+KEY_RESULT = "bot_result"
 
 
 app = FastAPI(title="HR Відправка")
 
-# Читання/запис JSON іде через supabase_store: база для чатів, розкладу, каталогів, історії;
-# решта файлів (черга команд) лишається локальною.
-load_json = store.load_json
-save_json = store.save_json
 
-store.log_status()
+def load_data(key: str, default):
+    return supabase_store.load_store(key, default)
 
 
-def make_cookie_token(user_id: int) -> str:
-    sig = hmac.new(SESSION_SECRET.encode("utf-8"), str(user_id).encode("utf-8"), hashlib.sha256).hexdigest()[:24]
-    return f"{user_id}:{sig}"
+def save_data(key: str, data):
+    supabase_store.save_store(key, data)
+
+
+def make_cookie_token() -> str:
+    sig = hmac.new(SESSION_SECRET.encode("utf-8"), b"hr_password_auth", hashlib.sha256).hexdigest()[:24]
+    return f"ok:{sig}"
 
 
 def parse_cookie_user(request: Request) -> int | None:
     token = request.cookies.get("hr_auth")
     if not token or ":" not in token:
         return None
-    uid_str, sig = token.split(":", 1)
-    if not uid_str.isdigit():
-        return None
-    expected = make_cookie_token(int(uid_str)).split(":", 1)[1]
-    if hmac.compare_digest(sig, expected) and is_allowed(int(uid_str)):
-        return int(uid_str)
+    prefix, sig = token.split(":", 1)
+    expected = make_cookie_token().split(":", 1)[1]
+    if prefix == "ok" and hmac.compare_digest(sig, expected):
+        return DEFAULT_UID
     return None
 
 
-def user_images_dir(user_id: int) -> str:
-    path = f"images_{user_id}"
-    os.makedirs(path, exist_ok=True)
-    return path
-
-
-def ensure_catalog(user_id: int) -> str:
-    """Ім'я каталогу користувача; якщо його ще немає, створює з catalog.json або порожній."""
-    name = f"catalog_{user_id}.json"
-    if not store.exists(name):
-        base = store.load_json("catalog.json", []) if os.path.exists("catalog.json") else []
-        store.save_json(name, base)
-    return name
+def catalog_key(user_id: int) -> str:
+    return f"catalog_{user_id}"
 
 
 def load_catalog(user_id: int):
-    return load_json(ensure_catalog(user_id), [])
+    items = load_data(catalog_key(user_id), None)
+    if items is None:
+        legacy = load_data("catalog", [])
+        save_data(catalog_key(user_id), legacy)
+        return legacy
+    return items
 
 
 def save_catalog(user_id: int, items):
-    save_json(f"catalog_{user_id}.json", items)
+    save_data(catalog_key(user_id), items)
 
 
 def make_unique_post_id(title: str, existing_ids: set) -> str:
@@ -174,7 +112,7 @@ def safe_filename_part(post_id: str) -> str:
 
 def get_chat_name(chat_ref) -> str:
     key = str(chat_ref)
-    labels = load_json(LABELS_FILE, {})
+    labels = load_data(KEY_LABELS, {})
     if isinstance(labels, dict) and key in labels:
         val = labels[key]
         if isinstance(val, dict) and val.get("title"):
@@ -185,7 +123,9 @@ def get_chat_name(chat_ref) -> str:
 
 
 def push_command(action: str, owner_user_id: int, extra: dict | None = None):
-    queue = load_json(QUEUE_FILE, [])
+    queue = load_data(KEY_QUEUE, [])
+    if not isinstance(queue, list):
+        queue = []
     entry = {
         "action": action,
         "owner_user_id": owner_user_id,
@@ -194,7 +134,7 @@ def push_command(action: str, owner_user_id: int, extra: dict | None = None):
     if extra:
         entry.update(extra)
     queue.append(entry)
-    save_json(QUEUE_FILE, queue)
+    save_data(KEY_QUEUE, queue)
 
 
 def esc(val) -> str:
@@ -225,29 +165,16 @@ def msg_redirect(text: str) -> RedirectResponse:
     return RedirectResponse("/?msg=" + quote_plus(text), status_code=303)
 
 
-def safe_describe(job) -> str:
-    """Опис розкладу, який не валить сторінку навіть для пошкодженого запису."""
-    try:
-        return schedule_rules.describe(job)
-    except Exception:
-        return "розклад (не вдалося прочитати)"
+def image_src_url(user_id: int, image_ref: str) -> str:
+    ref = (image_ref or "").strip()
+    if not ref:
+        return ""
+    if ref.startswith("http://") or ref.startswith("https://"):
+        return ref
+    fname = os.path.basename(ref)
+    return f"/media/{user_id}/{quote_plus(fname)}" if fname else ""
 
 
-def available_accounts() -> list:
-    """Імена акаунтів зі змінних середовища (без значень сесій). Якщо жодного не знайдено, лишається main."""
-    return accounts.account_ids() or ["main"]
-
-
-def image_src(uid: int, image: str) -> str:
-    """Посилання на картинку: хмарне (Supabase) або локальне через /media."""
-    image = (image or "").strip()
-    if image.startswith(("http://", "https://")):
-        return image
-    fname = os.path.basename(image)
-    return f"/media/{uid}/{fname}" if fname else ""
-
-
-# Скрипт «Вибрати всі» для списків картинок і чатів (звичайний рядок, не f-рядок)
 SELECT_ALL_JS = """<script>
 (function () {
   function boxes(name) {
@@ -414,6 +341,16 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         padding: 10px 12px;
         margin-bottom: 8px;
     }}
+    .acc-badge {{
+        display: inline-block;
+        background: #1d4ed8;
+        color: #eff6ff;
+        border-radius: 6px;
+        padding: 2px 8px;
+        font-size: 12px;
+        font-weight: 600;
+        margin-right: 6px;
+    }}
     .stats-grid {{
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
@@ -445,11 +382,11 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
 async def login_page(err: str = ""):
     err_box = f'<p style="color:#fca5a5;">{esc(err)}</p>' if err else ""
     return page_html(f"""
-    <div class="box" style="max-width:400px;margin:60px auto;">
-        <h2 style="margin-top:0;">Вхід</h2>
+    <div class="box" style="max-width:380px;margin:70px auto;">
+        <h2 style="margin-top:0;">Вхід у панель</h2>
         {err_box}
         <form method="post" action="/login">
-            <p><label>Пароль</label><input type="password" name="password" required autofocus></p>
+            <p><label>Пароль</label><input type="password" name="password" autofocus required></p>
             <button class="btn" type="submit" style="width:100%;">Увійти</button>
         </form>
     </div>
@@ -457,19 +394,12 @@ async def login_page(err: str = ""):
 
 
 @app.post("/login")
-async def login_submit(request: Request, password: str = Form(...)):
-    ip = client_ip(request)
-    if is_locked(ip):
-        return RedirectResponse("/login?err=Забагато+невдалих+спроб.+Зачекайте+5+хвилин", status_code=303)
-    user_id = workspace_for_password(password)
-    if user_id is None:
-        register_fail(ip)
+async def login_submit(password: str = Form(...)):
+    if not password_ok(password):
         return RedirectResponse("/login?err=Невірний+пароль", status_code=303)
-    _FAILS.pop(ip, None)
-    ensure_catalog(user_id)
+    load_catalog(DEFAULT_UID)
     resp = RedirectResponse("/", status_code=303)
-    resp.set_cookie("hr_auth", make_cookie_token(user_id), httponly=True, samesite="lax",
-                    max_age=60 * 60 * 24 * 30)
+    resp.set_cookie("hr_auth", make_cookie_token(), httponly=True, max_age=60 * 60 * 24 * 30)
     return resp
 
 
@@ -487,19 +417,17 @@ async def main_page(request: Request, msg: str = ""):
         return RedirectResponse("/login", status_code=303)
 
     posts = load_catalog(uid)
-    chats = load_json(CHATS_FILE, [])
-    jobs = load_json(SCHEDULE_FILE, [])
-    res = load_json(RESULT_FILE, {})
-    acc_ids = available_accounts()
+    chats = load_data(KEY_CHATS, [])
+    jobs = load_data(KEY_SCHEDULE, [])
+    res = load_data(KEY_RESULT, {})
 
     notice_html = f'<div class="notice">✅ {esc(msg)}</div>' if msg else ""
-    storage_box = f'<div style="font-size:12px;color:#94a3b8;margin-bottom:12px;">{esc(store.status_line())}</div>'
 
     post_cards = []
     for p in posts:
         pid = p["id"]
         txt = (p.get("text") or "").strip()
-        src = image_src(uid, p.get("image") or "")
+        src = image_src_url(uid, p.get("image") or "")
         img_tag = f'<img src="{esc(src)}" alt="">' if src else ""
         post_cards.append(f"""
         <div class="pick-card">
@@ -550,36 +478,34 @@ async def main_page(request: Request, msg: str = ""):
         for i in range(len(chats))
     )
 
-    account_options = "".join(
-        f'<option value="{esc(a)}">{esc(accounts.label(a))}</option>' for a in acc_ids
-    )
-
     job_items = []
     for idx, j in enumerate(jobs):
-        if not isinstance(j, dict):
-            continue
         c_names = ", ".join(get_chat_name(x) for x in j.get("chats", []))
-        p_names = ", ".join(str(x) for x in j.get("posts", []))
-        acc_name = j.get("account") or "main"
+        p_names = ", ".join(j.get("posts", []))
+        acc_txt = account_label(j.get("account"))
         job_items.append(f"""
         <div class="sched-row">
             <div>
-                <strong>⏰ {esc(safe_describe(j))}</strong> →
+                <span class="acc-badge">{esc(acc_txt)}</span>
+                <strong>⏰ {esc(schedule_rules.describe(j))}</strong> →
                 <span>Пости: <strong>{esc(p_names)}</strong></span> ·
-                <span>Чати: <strong>{esc(c_names)}</strong></span> ·
-                <span>Акаунт: <strong>{esc(acc_name)}</strong></span>
+                <span>Чати: <strong>{esc(c_names)}</strong></span>
             </div>
             <button class="btn btn-red" type="submit" form="delJobForm" name="idx" value="{idx}">Видалити</button>
         </div>
         """)
 
-    last_status = res.get("message", "")
+    account_options = "".join(
+        f'<option value="{esc(k)}">{esc(label)}</option>'
+        for k, label in ACCOUNTS
+    )
+
+    last_status = res.get("message", "") if isinstance(res, dict) else ""
     status_box = f'<div class="box" style="font-size:14px;"><strong>Останнє сповіщення:</strong> {last_status}</div>' if last_status else ""
 
     return page_html(f"""
     {notice_html}
     {status_box}
-    {storage_box}
 
     <form id="delPostForm" method="post" action="/post/delete" style="display:none;"></form>
     <form id="delJobForm" method="post" action="/schedule/delete" style="display:none;"></form>
@@ -630,16 +556,18 @@ async def main_page(request: Request, msg: str = ""):
         </div>
 
         <div class="box">
-            <h3 style="margin-top:0;">⚡ 3. Відправити одразу або поставити в розклад</h3>
+            <h3 style="margin-top:0;">⚡ 3. Обери акаунт і відправ або постав у розклад</h3>
             <div class="row" style="margin-bottom:12px;">
-                <label for="account_sel" style="color:#cbd5e1;">📤 З якого акаунта відправляти:</label>
-                <select name="account" id="account_sel" style="max-width:320px;">{account_options}</select>
-            </div>
-            <div class="row" style="margin-bottom:12px;">
+                <label style="display:flex;align-items:center;gap:8px;">
+                    <span>Акаунт відправки:</span>
+                    <select name="account" style="width:190px;">
+                        {account_options}
+                    </select>
+                </label>
                 <button class="btn btn-green" type="submit" name="mode" value="now">🚀 Відправити зараз</button>
             </div>
             <div style="border-top:1px solid #334155;padding-top:12px;">
-                <div style="color:#94a3b8;margin-bottom:8px;">Розклад (час за Києвом):</div>
+                <div style="color:#94a3b8;margin-bottom:8px;">Розклад (час за Києвом, піде з обраного вище акаунта):</div>
                 <div class="row" style="margin-bottom:8px;">
                     <label><input type="radio" name="sched_mode" value="daily" checked> Щодня</label>
                     <label><input type="radio" name="sched_mode" value="days"> У вибрані дні тижня</label>
@@ -678,10 +606,10 @@ async def cabinet_page(request: Request, msg: str = ""):
         return RedirectResponse("/login", status_code=303)
 
     today = datetime.now().strftime("%Y-%m-%d")
-    history = load_json(HISTORY_FILE, [])
+    history = load_data(KEY_HISTORY, [])
     posts = load_catalog(uid)
-    jobs = load_json(SCHEDULE_FILE, [])
-    res = load_json(RESULT_FILE, {})
+    jobs = load_data(KEY_SCHEDULE, [])
+    res = load_data(KEY_RESULT, {})
 
     today_runs = [h for h in history if h.get("date") == today]
     my_today_ok = sum(h.get("ok", 0) for h in today_runs if h.get("owner_user_id") == uid)
@@ -690,8 +618,8 @@ async def cabinet_page(request: Request, msg: str = ""):
     my_total_ok = sum(h.get("ok", 0) for h in history if h.get("owner_user_id") == uid)
 
     notice_html = f'<div class="notice">✅ {esc(msg)}</div>' if msg else ""
-    last_report_html = res.get("message") or "Звіт по переглядах і реакціях ще не формувався. Натисніть «Оновити звіт»."
-    report_updated = esc(res.get("updated_at") or "—")
+    last_report_html = (res.get("message") if isinstance(res, dict) else "") or "Звіт по переглядах і реакціях ще не формувався. Натисніть «Оновити звіт»."
+    report_updated = esc((res.get("updated_at") if isinstance(res, dict) else None) or "—")
 
     return page_html(f"""
     {notice_html}
@@ -762,39 +690,19 @@ async def post_add(
     uid = parse_cookie_user(request)
     if uid is None:
         return RedirectResponse("/login", status_code=303)
-    data = await photo.read()
-    if not data:
-        return msg_redirect("Порожній файл картинки")
-
     items = load_catalog(uid)
     existing_ids = {x["id"] for x in items}
     post_id = make_unique_post_id(title, existing_ids)
-    ext, ctype = store.sniff_image(data)
-    item = {"id": post_id, "text": text.strip()}
-    note = ""
-
-    if store.storage_enabled():
-        key = store.new_image_key(uid, ext)
-        try:
-            url = await asyncio.to_thread(store.upload_image, key, data, ctype)
-            item["image"] = url
-            item["image_key"] = key
-        except Exception as e:
-            note = f" УВАГА: у хмару не збережено ({str(e)[:120]}). Картинка лише локальна й зникне після деплою."
-
-    if "image" not in item:
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        fname = f"{safe_filename_part(post_id)}_{stamp}.{ext}"
-        rel_path = os.path.join(user_images_dir(uid), fname).replace("\\", "/")
-        with open(rel_path, "wb") as f:
-            f.write(data)
-        item["image"] = rel_path
-        if not note and not store.storage_enabled():
-            note = " УВАГА: хмара картинок не налаштована, картинка зникне після деплою."
-
-    items.append(item)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    orig_ext = os.path.splitext(photo.filename or "")[1].lower()
+    if orig_ext not in {".jpg", ".jpeg", ".png", ".webp"}:
+        orig_ext = ".jpg"
+    fname = f"{safe_filename_part(post_id)}_{stamp}{orig_ext}"
+    raw_bytes = await photo.read()
+    img_ref = supabase_store.upload_post_image(uid, fname, raw_bytes, photo.content_type)
+    items.append({"id": post_id, "image": img_ref, "text": text.strip()})
     save_catalog(uid, items)
-    return msg_redirect("Картинку додано." + note)
+    return RedirectResponse("/?msg=Картинку+додано", status_code=303)
 
 
 @app.post("/post/delete")
@@ -802,23 +710,8 @@ async def post_delete(request: Request, post_id: str = Form(...)):
     uid = parse_cookie_user(request)
     if uid is None:
         return RedirectResponse("/login", status_code=303)
-    items = load_catalog(uid)
-    target = next((x for x in items if x["id"] == post_id), None)
-    save_catalog(uid, [x for x in items if x["id"] != post_id])
-
-    if target:
-        key = target.get("image_key")
-        image = (target.get("image") or "").strip()
-        if key and store.storage_enabled():
-            try:
-                await asyncio.to_thread(store.delete_image, key)
-            except Exception as e:
-                print(f"[web] Не вдалося видалити {key} із хмари: {e}", flush=True)
-        elif image and not image.startswith(("http://", "https://")) and os.path.exists(image):
-            try:
-                os.remove(image)
-            except OSError:
-                pass
+    items = [x for x in load_catalog(uid) if x["id"] != post_id]
+    save_catalog(uid, items)
     return RedirectResponse("/?msg=Видалено", status_code=303)
 
 
@@ -831,16 +724,16 @@ async def chat_add(request: Request, new_chat: str = Form(...), new_label: str =
         parsed = normalize_chat_id(new_chat)
     except ValueError as e:
         return msg_redirect(str(e))
-    chats = load_json(CHATS_FILE, [])
+    chats = load_data(KEY_CHATS, [])
     if str(parsed) not in {str(c) for c in chats}:
         chats.append(parsed)
-        save_json(CHATS_FILE, chats)
+        save_data(KEY_CHATS, chats)
     if new_label.strip():
-        labels = load_json(LABELS_FILE, {})
+        labels = load_data(KEY_LABELS, {})
         if not isinstance(labels, dict):
             labels = {}
         labels[str(parsed)] = {"title": new_label.strip(), "manual": True}
-        save_json(LABELS_FILE, labels)
+        save_data(KEY_LABELS, labels)
     return msg_redirect(f"Чат додано: {parsed}")
 
 
@@ -849,11 +742,11 @@ async def chat_label(request: Request, chat_key: str = Form(...), label: str = F
     uid = parse_cookie_user(request)
     if uid is None:
         return RedirectResponse("/login", status_code=303)
-    labels = load_json(LABELS_FILE, {})
+    labels = load_data(KEY_LABELS, {})
     if not isinstance(labels, dict):
         labels = {}
     labels[chat_key] = {"title": label.strip(), "manual": True}
-    save_json(LABELS_FILE, labels)
+    save_data(KEY_LABELS, labels)
     return RedirectResponse("/?msg=Назву+збережено", status_code=303)
 
 
@@ -863,24 +756,21 @@ async def chat_delete(request: Request, chat_key: str = Form(...)):
     if uid is None:
         return RedirectResponse("/login", status_code=303)
 
-    save_json(CHATS_FILE, [c for c in load_json(CHATS_FILE, []) if str(c) != chat_key])
+    save_data(KEY_CHATS, [c for c in load_data(KEY_CHATS, []) if str(c) != chat_key])
 
-    labels = load_json(LABELS_FILE, {})
+    labels = load_data(KEY_LABELS, {})
     if isinstance(labels, dict) and chat_key in labels:
         labels.pop(chat_key)
-        save_json(LABELS_FILE, labels)
+        save_data(KEY_LABELS, labels)
 
-    # прибрати чат із розкладу; правила без чатів видаляються
-    jobs, kept, dropped = load_json(SCHEDULE_FILE, []), [], 0
+    jobs, kept, dropped = load_data(KEY_SCHEDULE, []), [], 0
     for j in jobs:
-        if not isinstance(j, dict):
-            continue
         j["chats"] = [x for x in j.get("chats", []) if str(x) != chat_key]
         if j["chats"]:
             kept.append(j)
         else:
             dropped += 1
-    save_json(SCHEDULE_FILE, kept)
+    save_data(KEY_SCHEDULE, kept)
 
     extra = f" (видалено правил розкладу без чатів: {dropped})" if dropped else ""
     return msg_redirect("Чат видалено" + extra)
@@ -900,27 +790,25 @@ async def chat_edit_id(request: Request, old_key: str = Form(...), new_id: str =
     if new_key == old_key:
         return msg_redirect("ID не змінився")
 
-    chats = load_json(CHATS_FILE, [])
+    chats = load_data(KEY_CHATS, [])
     if new_key in {str(c) for c in chats}:
         return msg_redirect("Чат із таким ID уже є")
-    save_json(CHATS_FILE, [new if str(c) == old_key else c for c in chats])
+    save_data(KEY_CHATS, [new if str(c) == old_key else c for c in chats])
 
-    labels = load_json(LABELS_FILE, {})
+    labels = load_data(KEY_LABELS, {})
     if isinstance(labels, dict) and old_key in labels:
         labels[new_key] = labels.pop(old_key)
-        save_json(LABELS_FILE, labels)
+        save_data(KEY_LABELS, labels)
 
-    jobs = load_json(SCHEDULE_FILE, [])
+    jobs = load_data(KEY_SCHEDULE, [])
     for j in jobs:
-        if not isinstance(j, dict):
-            continue
         out = []
         for x in j.get("chats", []):
             v = new_key if str(x) == old_key else str(x)
             if v not in out:
                 out.append(v)
         j["chats"] = out
-    save_json(SCHEDULE_FILE, jobs)
+    save_data(KEY_SCHEDULE, jobs)
 
     return msg_redirect(f"ID змінено на {new_key}")
 
@@ -938,7 +826,7 @@ async def chat_sync(request: Request):
 async def send_or_schedule(
     request: Request,
     mode: str = Form("now"),
-    account: str = Form("main"),
+    account: str = Form("acc_1"),
     sched_mode: str = Form("daily"),
     time_str: str = Form("10:00"),
     date_str: str = Form(""),
@@ -952,33 +840,21 @@ async def send_or_schedule(
     if not posts or not chats:
         return RedirectResponse("/?msg=Обери+хоча+б+одну+картинку+і+один+чат", status_code=303)
 
-    account = (account or "main").strip() or "main"
-    if account not in available_accounts():
-        return msg_redirect(f"Невідомий акаунт: {account}")
+    acc_key = normalize_account(account)
 
     if mode == "now":
-        push_command("send_custom", owner_user_id=uid, extra={"chats": chats, "posts": posts, "account": account})
-        return msg_redirect(f"Відправку запущено з акаунта {account}")
+        push_command("send_custom", owner_user_id=uid, extra={"chats": chats, "posts": posts, "account": acc_key})
+        return RedirectResponse("/?msg=Відправку+запущено+(" + quote_plus(account_label(acc_key)) + ")", status_code=303)
 
     try:
-        job = schedule_rules.build_job(uid, sched_mode, time_str, days, date_str, posts, chats, account=account)
+        job = schedule_rules.build_job(uid, sched_mode, time_str, days, date_str, posts, chats)
     except ValueError as e:
         return msg_redirect(str(e))
-    except TypeError:
-        traceback.print_exc()
-        return msg_redirect("ПОМИЛКА: на сервері стара версія schedule_rules.py. Замініть файл і зробіть деплой.")
-    except Exception as e:
-        traceback.print_exc()
-        return msg_redirect(f"Помилка розкладу: {type(e).__name__}: {e}")
-
-    try:
-        jobs = load_json(SCHEDULE_FILE, [])
-        jobs.append(job)
-        save_json(SCHEDULE_FILE, jobs)
-        return msg_redirect(f"Додано в розклад: {schedule_rules.describe(job)} (акаунт {account})")
-    except Exception as e:
-        traceback.print_exc()
-        return msg_redirect(f"Помилка збереження розкладу: {type(e).__name__}: {e}")
+    job["account"] = acc_key
+    jobs = load_data(KEY_SCHEDULE, [])
+    jobs.append(job)
+    save_data(KEY_SCHEDULE, jobs)
+    return msg_redirect(f"Додано в розклад ({account_label(acc_key)}): " + schedule_rules.describe(job))
 
 
 @app.post("/schedule/delete")
@@ -986,8 +862,8 @@ async def schedule_delete(request: Request, idx: int = Form(...)):
     uid = parse_cookie_user(request)
     if uid is None:
         return RedirectResponse("/login", status_code=303)
-    jobs = load_json(SCHEDULE_FILE, [])
+    jobs = load_data(KEY_SCHEDULE, [])
     if 0 <= idx < len(jobs):
         jobs.pop(idx)
-        save_json(SCHEDULE_FILE, jobs)
+        save_data(KEY_SCHEDULE, jobs)
     return RedirectResponse("/?msg=Розклад+видалено", status_code=303)
