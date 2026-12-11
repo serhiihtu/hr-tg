@@ -19,10 +19,11 @@ SESSION_SECRET = os.getenv("WEB_SECRET", ACCESS_PASSWORD + "_hr_simple_secret")
 CHATS_FILE = "chats.json"
 LABELS_FILE = "chat_labels.json"
 SCHEDULE_FILE = "schedule_jobs.json"
+HISTORY_FILE = "send_history.json"
 QUEUE_FILE = "command_queue.json"
 RESULT_FILE = "bot_result.json"
 
-app = FastAPI(title="HR Проста Панель")
+app = FastAPI(title="HR Відправка")
 
 
 def load_json(path: str, default):
@@ -149,13 +150,19 @@ async def serve_media(user_id: int, filename: str):
     return JSONResponse({"error": "not found"}, status_code=404)
 
 
-def page_html(content: str, uid: int | None = None) -> str:
+def page_html(content: str, uid: int | None = None, active: str = "main") -> str:
     top = ""
     if uid is not None:
+        m_cls = "nav-btn active" if active == "main" else "nav-btn"
+        c_cls = "nav-btn active" if active == "cabinet" else "nav-btn"
         top = f"""
         <div class="bar">
-          <div><strong>HR Відправка</strong> · ID: <code>{uid}</code></div>
-          <a href="/logout" class="link-out">Вийти</a>
+          <div class="row" style="gap:12px;">
+            <strong>HR Відправка</strong>
+            <a href="/" class="{m_cls}">🖼 Головна</a>
+            <a href="/cabinet" class="{c_cls}">👤 Кабінет і Звіт</a>
+          </div>
+          <div>ID: <code>{uid}</code> · <a href="/logout" class="link-out">Вийти</a></div>
         </div>
         """
     return f"""<!DOCTYPE html>
@@ -173,11 +180,25 @@ def page_html(content: str, uid: int | None = None) -> str:
   }}
   .bar {{
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: center;
+    gap: 10px;
     padding: 12px 20px;
     background: #1e293b;
     border-bottom: 1px solid #334155;
+  }}
+  .nav-btn {{
+    color: #cbd5e1;
+    text-decoration: none;
+    padding: 6px 12px;
+    border-radius: 8px;
+    font-size: 14px;
+    font-weight: 600;
+  }}
+  .nav-btn.active, .nav-btn:hover {{
+    background: #3b82f6;
+    color: #fff;
   }}
   .link-out {{ color: #94a3b8; text-decoration: none; font-size: 14px; }}
   .wrap {{ max-width: 1080px; margin: 20px auto; padding: 0 14px; }}
@@ -249,6 +270,22 @@ def page_html(content: str, uid: int | None = None) -> str:
     border-radius: 10px;
     padding: 10px 12px;
     margin-bottom: 8px;
+  }}
+  .stats-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px;
+  }}
+  .stat-card {{
+    background: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 10px;
+    padding: 14px;
+  }}
+  .stat-val {{
+    font-size: 24px;
+    font-weight: 700;
+    margin-top: 6px;
   }}
 </style>
 </head>
@@ -426,7 +463,89 @@ async def main_page(request: Request, msg: str = ""):
       <h3 style="margin-top:0;">🕒 Розклад</h3>
       {"".join(job_items) if job_items else "<p style='color:#94a3b8;'>Поки порожньо.</p>"}
     </div>
-    """, uid=uid)
+    """, uid=uid, active="main")
+
+
+@app.get("/cabinet", response_class=HTMLResponse)
+async def cabinet_page(request: Request, msg: str = ""):
+    uid = parse_cookie_user(request)
+    if uid is None:
+        return RedirectResponse("/login", status_code=303)
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    history = load_json(HISTORY_FILE, [])
+    posts = load_catalog(uid)
+    jobs = load_json(SCHEDULE_FILE, [])
+    res = load_json(RESULT_FILE, {})
+
+    today_runs = [h for h in history if h.get("date") == today]
+    my_today_ok = sum(h.get("ok", 0) for h in today_runs if h.get("owner_user_id") == uid)
+    all_today_ok = sum(h.get("ok", 0) for h in today_runs)
+    all_today_fail = sum(h.get("fail", 0) for h in today_runs)
+    my_total_ok = sum(h.get("ok", 0) for h in history if h.get("owner_user_id") == uid)
+
+    notice_html = f'<div class="notice">✅ {esc(msg)}</div>' if msg else ""
+    last_report_html = res.get("message") or "Звіт по переглядах і реакціях ще не формувався. Натисніть «Оновити звіт»."
+    report_updated = esc(res.get("updated_at") or "—")
+
+    return page_html(f"""
+    {notice_html}
+
+    <div class="box">
+      <h2 style="margin-top:0;">👤 Кабінет · Статистика за день ({esc(today)})</h2>
+      <p style="color:#94a3b8;margin-top:0;">Ваш ID: <code>{uid}</code></p>
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div style="color:#94a3b8;font-size:13px;">Мої відправки сьогодні</div>
+          <div class="stat-val">{my_today_ok}</div>
+        </div>
+        <div class="stat-card">
+          <div style="color:#94a3b8;font-size:13px;">Всього відправлено сьогодні</div>
+          <div class="stat-val">{all_today_ok}</div>
+        </div>
+        <div class="stat-card">
+          <div style="color:#94a3b8;font-size:13px;">Помилок сьогодні</div>
+          <div class="stat-val">{all_today_fail}</div>
+        </div>
+        <div class="stat-card">
+          <div style="color:#94a3b8;font-size:13px;">Моїх відправок за весь час</div>
+          <div class="stat-val">{my_total_ok}</div>
+        </div>
+        <div class="stat-card">
+          <div style="color:#94a3b8;font-size:13px;">Картинок у моїй базі</div>
+          <div class="stat-val">{len(posts)}</div>
+        </div>
+        <div class="stat-card">
+          <div style="color:#94a3b8;font-size:13px;">Правил у розкладі</div>
+          <div class="stat-val">{len(jobs)}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="box">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <div>
+          <h2 style="margin:0;">📊 Звіт по переглядах та реакціях</h2>
+          <div style="color:#94a3b8;font-size:12px;margin-top:4px;">Оновлено: {report_updated}</div>
+        </div>
+        <form method="post" action="/cabinet/report" style="margin:0;">
+          <button class="btn btn-green" type="submit">🔄 Оновити звіт</button>
+        </form>
+      </div>
+      <div style="background:#0f172a;border:1px solid #334155;border-radius:10px;padding:14px;line-height:1.5;">
+        {last_report_html}
+      </div>
+    </div>
+    """, uid=uid, active="cabinet")
+
+
+@app.post("/cabinet/report")
+async def cabinet_report(request: Request):
+    uid = parse_cookie_user(request)
+    if uid is None:
+        return RedirectResponse("/login", status_code=303)
+    push_command("report", owner_user_id=uid)
+    return RedirectResponse("/cabinet?msg=Запит+на+звіт+відправлено.+Оновіть+сторінку+через+3-5+секунд", status_code=303)
 
 
 @app.post("/post/add")
