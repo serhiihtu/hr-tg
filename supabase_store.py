@@ -23,7 +23,21 @@ import urllib.request
 import uuid
 
 DB_URL = (os.getenv("SUPABASE_DB_URL") or os.getenv("DATABASE_URL") or "").strip()
-SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+
+
+def normalize_base_url(raw: str) -> str:
+    """Лише схема й хост: https://xxxx.supabase.co. Зайве (/rest/v1, /storage/v1, слеш, пробіли, лапки) відкидається,
+    адреса без https:// отримує його."""
+    raw = (raw or "").strip().strip("\"'")
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "https://" + raw
+    p = urllib.parse.urlsplit(raw)
+    return f"{p.scheme}://{p.netloc}" if p.netloc else ""
+
+
+SUPABASE_URL = normalize_base_url(os.getenv("SUPABASE_URL"))
 SUPABASE_KEY = (os.getenv("SUPABASE_KEY") or "").strip()
 BUCKET = (os.getenv("SUPABASE_BUCKET") or "hr-images").strip()
 CACHE_TTL = float(os.getenv("STORE_CACHE_SEC", "5"))
@@ -320,6 +334,8 @@ def status_line() -> str:
     db = "✅ база" if s["db_ok"] else ("❌ база не підключена" if s["db_configured"] else "⚠️ база не налаштована")
     st = "✅ хмара картинок" if s["storage"] else "⚠️ хмара картинок не налаштована"
     line = f"Збереження: {db} · {st}"
+    if SUPABASE_URL:
+        line += f" · {urllib.parse.urlsplit(SUPABASE_URL).netloc}"
     if LAST_ERROR:
         line += f" · остання помилка хмари: {LAST_ERROR}"
     return line
