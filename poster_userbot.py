@@ -15,7 +15,31 @@ load_dotenv()
 
 API_ID_RAW = os.getenv("TG_API_ID", "").strip()
 API_HASH = os.getenv("TG_API_HASH", "").strip()
-SESSION_STRING = os.getenv("TG_SESSION_STRING", "").strip()
+
+ACCOUNT_SESSIONS = {
+    "acc_1": (os.getenv("TG_SESSION_ACC_1") or os.getenv("TG_SESSION_STRING") or "").strip(),
+    "acc_2": (os.getenv("TG_SESSION_ACC_2") or "").strip(),
+}
+ACCOUNT_LABELS = {
+    "acc_1": "Акаунт 1",
+    "acc_2": "Акаунт 2",
+}
+
+
+def resolve_account_key(raw_account: str | None) -> str:
+    key = (raw_account or "").strip()
+    if key in ACCOUNT_SESSIONS and ACCOUNT_SESSIONS[key]:
+        return key
+    if ACCOUNT_SESSIONS["acc_1"]:
+        return "acc_1"
+    if ACCOUNT_SESSIONS["acc_2"]:
+        return "acc_2"
+    return "acc_1"
+
+
+def get_account_label(account_key: str | None) -> str:
+    k = resolve_account_key(account_key)
+    return ACCOUNT_LABELS.get(k, k)
 
 
 CHATS_FILE = "chats.json"
@@ -83,13 +107,14 @@ def load_user_catalog(user_id: int):
     return load_json("catalog.json", [])
 
 
-def append_history(owner_user_id: int, ok_count: int, fail_count: int, posts_count: int, chats_count: int):
+def append_history(owner_user_id: int, ok_count: int, fail_count: int, posts_count: int, chats_count: int, account_key: str = "acc_1"):
     history = load_json(HISTORY_FILE, [])
     if not isinstance(history, list):
         history = []
     now = datetime.now()
     history.append({
         "owner_user_id": owner_user_id,
+        "account": account_key,
         "date": now.strftime("%Y-%m-%d"),
         "time": now.strftime("%H:%M:%S"),
         "ok": ok_count,
@@ -130,11 +155,22 @@ async def get_entity_safe(client: TelegramClient, peer):
     try:
         return await client.get_entity(peer)
     except Exception:
-        await refresh_dialogs(client)  # одна повторна спроба після оновлення кешу
+        await refresh_dialogs(client)
         return await client.get_entity(peer)
 
 
-async def sync_chats_from_tg(client: TelegramClient, owner_user_id: int):
+async def create_connected_client(account_key: str | None) -> tuple[TelegramClient, str]:
+    acc_key = resolve_account_key(account_key)
+    session_str = ACCOUNT_SESSIONS.get(acc_key, "").strip()
+    if not session_str:
+        raise RuntimeError(f"Не задана сесія для {get_account_label(acc_key)} ({acc_key}).")
+    client = TelegramClient(StringSession(session_str), int(API_ID_RAW), API_HASH)
+    await client.start()
+    await refresh_dialogs(client)
+    return client, acc_key
+
+
+async def sync_chats_from_tg(client: TelegramClient, owner_user_id: int, acc_label: str):
     chats = load_json(CHATS_FILE, [])
     updated = 0
     for c in chats:
@@ -150,26 +186,26 @@ async def sync_chats_from_tg(client: TelegramClient, owner_user_id: int):
             updated += 1
         except Exception as e:
             print(f"[sync_chats] Не вдалося отримати назву чату {c}: {type(e).__name__}: {e}", flush=True)
-    write_result(f"Оновлено назв чатів: <strong>{updated}</strong>")
+    write_result(f"[{esc_html(acc_label)}] Оновлено назв чатів: <strong>{updated}</strong>")
 
 
-async def send_selected(client: TelegramClient, owner_user_id: int, chat_refs: list, post_ids: list):
+async def send_selected(client: TelegramClient, owner_user_id: int, chat_refs: list, post_ids: list, acc_key: str, acc_label: str):
     catalog = load_user_catalog(owner_user_id)
     posts_map = {str(p.get("id")): p for p in catalog}
     selected_posts = [posts_map[pid] for pid in post_ids if str(pid) in posts_map]
 
     if not selected_posts:
-        write_result("Помилка: обрані пости не знайдено в каталозі.")
+        write_result(f"[{esc_html(acc_label)}] Помилка: обрані пости не знайдено в каталозі.")
         return
 
     target_chats = chat_refs if chat_refs else load_json(CHATS_FILE, [])
     if not target_chats:
-        write_result("Помилка: список чатів для відправки порожній.")
+        write_result(f"[{esc_html(acc_label)}] Помилка: список чатів для відправки порожній.")
         return
 
     ok_count = 0
     fail_count = 0
-    errors = []  # короткі причини помилок для звіту в панелі
+    errors = []
     sent_records = load_json("sent_messages.json", [])
     if not isinstance(sent_records, list):
         sent_records = []
@@ -179,7 +215,7 @@ async def send_selected(client: TelegramClient, owner_user_id: int, chat_refs: l
         try:
             entity = await get_entity_safe(client, peer)
         except Exception as e:
-            print(f"[send] Помилка доступу до чату {c_ref}: {type(e).__name__}: {e}", flush=True)
+            print(f"[send:{acc_key}] Помилка доступу до чату {c_ref}: {type(e).__name__}: {e}", flush=True)
             fail_count += len(selected_posts)
             errors.append(f"{get_chat_title(c_ref)}: {type(e).__name__}")
             continue
@@ -197,6 +233,7 @@ async def send_selected(client: TelegramClient, owner_user_id: int, chat_refs: l
                 ok_count += 1
                 sent_records.append({
                     "owner_user_id": owner_user_id,
+                    "account": acc_key,
                     "chat_ref": str(c_ref),
                     "chat_title": get_chat_title(c_ref),
                     "post_id": pid,
@@ -205,25 +242,25 @@ async def send_selected(client: TelegramClient, owner_user_id: int, chat_refs: l
                 })
                 await asyncio.sleep(1.2)
             except Exception as e:
-                print(f"[send] Не вдалося надіслати '{pid}' у {c_ref}: {type(e).__name__}: {e}", flush=True)
+                print(f"[send:{acc_key}] Не вдалося надіслати '{pid}' у {c_ref}: {type(e).__name__}: {e}", flush=True)
                 fail_count += 1
                 errors.append(f"{get_chat_title(c_ref)}: {type(e).__name__}")
 
     save_json("sent_messages.json", sent_records[-200:])
-    append_history(owner_user_id, ok_count, fail_count, len(selected_posts), len(target_chats))
+    append_history(owner_user_id, ok_count, fail_count, len(selected_posts), len(target_chats), account_key=acc_key)
 
     summary = (
-        f"Відправлено: <strong>{ok_count}</strong>, помилок: <strong>{fail_count}</strong> "
+        f"[{esc_html(acc_label)}] Відправлено: <strong>{ok_count}</strong>, помилок: <strong>{fail_count}</strong> "
         f"(постів: {len(selected_posts)}, чатів: {len(target_chats)})."
     )
     if errors:
         uniq = list(dict.fromkeys(errors))[:8]
         summary += "<br>Причини помилок: " + "; ".join(esc_html(x) for x in uniq)
-    print(f"[send_selected] {summary}", flush=True)
-    write_result(summary, {"ok": ok_count, "fail": fail_count})
+    print(f"[send_selected:{acc_key}] {summary}", flush=True)
+    write_result(summary, {"ok": ok_count, "fail": fail_count, "account": acc_key})
 
 
-async def collect_stats_report(client: TelegramClient, owner_user_id: int):
+async def collect_stats_report(client: TelegramClient, owner_user_id: int, acc_label: str):
     sent_records = load_json("sent_messages.json", [])
     if not isinstance(sent_records, list) or not sent_records:
         write_result("Ще немає надісланих повідомлень для збору статистики переглядів та реакцій.")
@@ -239,6 +276,7 @@ async def collect_stats_report(client: TelegramClient, owner_user_id: int):
         msg_id = rec.get("msg_id")
         pid = rec.get("post_id", "пост")
         cname = rec.get("chat_title") or get_chat_title(c_ref)
+        rec_acc = get_account_label(rec.get("account"))
         if not msg_id:
             continue
 
@@ -271,12 +309,12 @@ async def collect_stats_report(client: TelegramClient, owner_user_id: int):
             print(f"[report] Помилка збору метрик для {cname} ({msg_id}): {type(e).__name__}: {e}", flush=True)
 
         lines.append(
-            f"• <strong>{esc_html(cname)}</strong> — <code>{esc_html(pid)}</code>: "
+            f"• [{esc_html(rec_acc)}] <strong>{esc_html(cname)}</strong> — <code>{esc_html(pid)}</code>: "
             f"👁 переглядів: <strong>{esc_html(views_str)}</strong>, ❤️ реакцій: <strong>{react_count}</strong>"
         )
 
     header = (
-        f"<div><strong>Разом по останніх {len(lines)} відправках:</strong> "
+        f"<div><strong>Разом по останніх {len(lines)} відправках ({esc_html(acc_label)}):</strong> "
         f"👁 <strong>{total_views}</strong> переглядів · ❤️ <strong>{total_reactions}</strong> реакцій</div><br>"
     )
     html_report = header + "<br>".join(lines) if lines else "Немає даних для звіту."
@@ -284,7 +322,7 @@ async def collect_stats_report(client: TelegramClient, owner_user_id: int):
     print("[report] Звіт переглядів та реакцій оновлено.", flush=True)
 
 
-async def process_queue(client: TelegramClient):
+async def process_queue():
     queue = load_json(QUEUE_FILE, [])
     if not isinstance(queue, list) or not queue:
         return
@@ -295,53 +333,88 @@ async def process_queue(client: TelegramClient):
             continue
         action = cmd.get("action")
         owner_id = int(cmd.get("owner_user_id") or 0)
+        acc_label = get_account_label(cmd.get("account"))
 
-        if action == "send_custom":
-            await send_selected(
-                client,
-                owner_user_id=owner_id,
-                chat_refs=cmd.get("chats", []),
-                post_ids=cmd.get("posts", []),
-            )
-        elif action == "sync_chats":
-            await sync_chats_from_tg(client, owner_user_id=owner_id)
-        elif action == "report":
-            await collect_stats_report(client, owner_user_id=owner_id)
+        client = None
+        try:
+            client, active_key = await create_connected_client(cmd.get("account"))
+            active_label = get_account_label(active_key)
+
+            if action == "send_custom":
+                await send_selected(
+                    client,
+                    owner_user_id=owner_id,
+                    chat_refs=cmd.get("chats", []),
+                    post_ids=cmd.get("posts", []),
+                    acc_key=active_key,
+                    acc_label=active_label,
+                )
+            elif action == "sync_chats":
+                await sync_chats_from_tg(client, owner_user_id=owner_id, acc_label=active_label)
+            elif action == "report":
+                await collect_stats_report(client, owner_user_id=owner_id, acc_label=active_label)
+        except Exception as e:
+            print(f"[queue] Помилка виконання '{action}' ({acc_label}): {type(e).__name__}: {e}", flush=True)
+            write_result(f"[{esc_html(acc_label)}] Помилка підключення акаунта: {esc_html(e)}")
+        finally:
+            if client is not None:
+                await client.disconnect()
 
 
-async def process_schedule(client: TelegramClient, now=None):
+async def process_schedule(now=None):
     """Розклад за днями тижня / датою / щодня, час за Києвом (див. schedule_rules.py)."""
     jobs = load_json(SCHEDULE_FILE, [])
     if not isinstance(jobs, list) or not jobs:
         return
 
     for job, key in schedule_rules.due_jobs([j for j in jobs if isinstance(j, dict)], now):
-        schedule_rules.mark_done(job, key)  # позначаємо ДО відправки, щоб не було дублів
+        schedule_rules.mark_done(job, key)
         owner_id = int(job.get("owner_user_id") or 0)
-        print(f"[schedule] Запуск: {schedule_rules.describe(job)} ({key})", flush=True)
-        await send_selected(
-            client,
-            owner_user_id=owner_id,
-            chat_refs=job.get("chats", []),
-            post_ids=job.get("posts", []),
-        )
+        acc_label = get_account_label(job.get("account"))
+        print(f"[schedule] Запуск ({acc_label}): {schedule_rules.describe(job)} ({key})", flush=True)
+
+        client = None
+        try:
+            client, active_key = await create_connected_client(job.get("account"))
+            active_label = get_account_label(active_key)
+            await send_selected(
+                client,
+                owner_user_id=owner_id,
+                chat_refs=job.get("chats", []),
+                post_ids=job.get("posts", []),
+                acc_key=active_key,
+                acc_label=active_label,
+            )
+        except Exception as e:
+            print(f"[schedule] Помилка відправки ({acc_label}): {type(e).__name__}: {e}", flush=True)
+            write_result(f"[{esc_html(acc_label)}] Помилка розкладу: {esc_html(e)}")
+        finally:
+            if client is not None:
+                await client.disconnect()
 
 
 async def main():
-    if not API_ID_RAW or not API_HASH or not SESSION_STRING:
-        raise RuntimeError("Не задані TG_API_ID, TG_API_HASH або TG_SESSION_STRING у змінних середовища.")
+    if not API_ID_RAW or not API_HASH or not any(ACCOUNT_SESSIONS.values()):
+        raise RuntimeError("Не задані TG_API_ID, TG_API_HASH або жодна сесія (TG_SESSION_ACC_1 / TG_SESSION_ACC_2 / TG_SESSION_STRING).")
 
-    client = TelegramClient(StringSession(SESSION_STRING), int(API_ID_RAW), API_HASH)
-    await client.start()
-    me = await client.get_me()
-    print(f"[poster_userbot] Запущено та підключено до Telegram як: {getattr(me, 'first_name', '')} "
-          f"@{getattr(me, 'username', None)} (id {getattr(me, 'id', '?')})", flush=True)
-    await refresh_dialogs(client)
+    for key, sess in ACCOUNT_SESSIONS.items():
+        if sess:
+            c = TelegramClient(StringSession(sess), int(API_ID_RAW), API_HASH)
+            try:
+                await c.start()
+                me = await c.get_me()
+                print(
+                    f"[poster_userbot] Перевірено {ACCOUNT_LABELS[key]} ({key}): "
+                    f"{getattr(me, 'first_name', '')} @{getattr(me, 'username', None)} (id {getattr(me, 'id', '?')})",
+                    flush=True,
+                )
+            finally:
+                await c.disconnect()
 
     while True:
         try:
-            await process_queue(client)
-            await process_schedule(client)
+            await process_queue()
+            await process_schedule()
         except Exception as e:
             print(f"[poster_userbot] Помилка в циклі: {type(e).__name__}: {e}", flush=True)
         await asyncio.sleep(2)

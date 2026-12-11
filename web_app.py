@@ -21,6 +21,21 @@ load_dotenv()
 ACCESS_PASSWORD = os.getenv("BOT_ACCESS_PASSWORD", "1234")
 SESSION_SECRET = os.getenv("WEB_SECRET", ACCESS_PASSWORD + "_hr_simple_secret")
 
+ACCOUNTS = [
+    ("acc_1", "Акаунт 1"),
+    ("acc_2", "Акаунт 2"),
+]
+ACCOUNT_TITLES = dict(ACCOUNTS)
+
+
+def normalize_account(raw: str | None) -> str:
+    val = (raw or "").strip()
+    return val if val in ACCOUNT_TITLES else "acc_1"
+
+
+def account_label(raw: str | None) -> str:
+    return ACCOUNT_TITLES.get(normalize_account(raw), "Акаунт 1")
+
 
 def _parse_users() -> dict:
     """ALLOWED_IDS="111,222"            - ці ID заходять із загальним паролем BOT_ACCESS_PASSWORD
@@ -191,7 +206,6 @@ def msg_redirect(text: str) -> RedirectResponse:
     return RedirectResponse("/?msg=" + quote_plus(text), status_code=303)
 
 
-# Скрипт «Вибрати всі» для списків картинок і чатів (звичайний рядок, не f-рядок)
 SELECT_ALL_JS = """<script>
 (function () {
   function boxes(name) {
@@ -314,7 +328,7 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         border-radius: 8px;
         flex-shrink: 0;
     }}
-    input[type="text"], input[type="time"], input[type="date"], input[type="password"], input[type="number"] {{
+    input[type="text"], input[type="time"], input[type="date"], input[type="password"], input[type="number"], select {{
         width: 100%;
         box-sizing: border-box;
         padding: 9px 11px;
@@ -357,6 +371,16 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         border-radius: 10px;
         padding: 10px 12px;
         margin-bottom: 8px;
+    }}
+    .acc-badge {{
+        display: inline-block;
+        background: #1d4ed8;
+        color: #eff6ff;
+        border-radius: 6px;
+        padding: 2px 8px;
+        font-size: 12px;
+        font-weight: 600;
+        margin-right: 6px;
     }}
     .stats-grid {{
         display: grid;
@@ -490,9 +514,11 @@ async def main_page(request: Request, msg: str = ""):
     for idx, j in enumerate(jobs):
         c_names = ", ".join(get_chat_name(x) for x in j.get("chats", []))
         p_names = ", ".join(j.get("posts", []))
+        acc_txt = account_label(j.get("account"))
         job_items.append(f"""
         <div class="sched-row">
             <div>
+                <span class="acc-badge">{esc(acc_txt)}</span>
                 <strong>⏰ {esc(schedule_rules.describe(j))}</strong> →
                 <span>Пости: <strong>{esc(p_names)}</strong></span> ·
                 <span>Чати: <strong>{esc(c_names)}</strong></span>
@@ -500,6 +526,11 @@ async def main_page(request: Request, msg: str = ""):
             <button class="btn btn-red" type="submit" form="delJobForm" name="idx" value="{idx}">Видалити</button>
         </div>
         """)
+
+    account_options = "".join(
+        f'<option value="{esc(k)}">{esc(label)}</option>'
+        for k, label in ACCOUNTS
+    )
 
     last_status = res.get("message", "")
     status_box = f'<div class="box" style="font-size:14px;"><strong>Останнє сповіщення:</strong> {last_status}</div>' if last_status else ""
@@ -557,12 +588,18 @@ async def main_page(request: Request, msg: str = ""):
         </div>
 
         <div class="box">
-            <h3 style="margin-top:0;">⚡ 3. Відправити одразу або поставити в розклад</h3>
+            <h3 style="margin-top:0;">⚡ 3. Обери акаунт і відправ або постав у розклад</h3>
             <div class="row" style="margin-bottom:12px;">
+                <label style="display:flex;align-items:center;gap:8px;">
+                    <span>Акаунт відправки:</span>
+                    <select name="account" style="width:190px;">
+                        {account_options}
+                    </select>
+                </label>
                 <button class="btn btn-green" type="submit" name="mode" value="now">🚀 Відправити зараз</button>
             </div>
             <div style="border-top:1px solid #334155;padding-top:12px;">
-                <div style="color:#94a3b8;margin-bottom:8px;">Розклад (час за Києвом):</div>
+                <div style="color:#94a3b8;margin-bottom:8px;">Розклад (час за Києвом, піде з обраного вище акаунта):</div>
                 <div class="row" style="margin-bottom:8px;">
                     <label><input type="radio" name="sched_mode" value="daily" checked> Щодня</label>
                     <label><input type="radio" name="sched_mode" value="days"> У вибрані дні тижня</label>
@@ -757,7 +794,6 @@ async def chat_delete(request: Request, chat_key: str = Form(...)):
         labels.pop(chat_key)
         save_json(LABELS_FILE, labels)
 
-    # прибрати чат із розкладу; правила без чатів видаляються
     jobs, kept, dropped = load_json(SCHEDULE_FILE, []), [], 0
     for j in jobs:
         j["chats"] = [x for x in j.get("chats", []) if str(x) != chat_key]
@@ -821,6 +857,7 @@ async def chat_sync(request: Request):
 async def send_or_schedule(
     request: Request,
     mode: str = Form("now"),
+    account: str = Form("acc_1"),
     sched_mode: str = Form("daily"),
     time_str: str = Form("10:00"),
     date_str: str = Form(""),
@@ -834,18 +871,21 @@ async def send_or_schedule(
     if not posts or not chats:
         return RedirectResponse("/?msg=Обери+хоча+б+одну+картинку+і+один+чат", status_code=303)
 
+    acc_key = normalize_account(account)
+
     if mode == "now":
-        push_command("send_custom", owner_user_id=uid, extra={"chats": chats, "posts": posts})
-        return RedirectResponse("/?msg=Відправку+запущено", status_code=303)
+        push_command("send_custom", owner_user_id=uid, extra={"chats": chats, "posts": posts, "account": acc_key})
+        return RedirectResponse("/?msg=Відправку+запущено+(" + quote_plus(account_label(acc_key)) + ")", status_code=303)
 
     try:
         job = schedule_rules.build_job(uid, sched_mode, time_str, days, date_str, posts, chats)
     except ValueError as e:
         return msg_redirect(str(e))
+    job["account"] = acc_key
     jobs = load_json(SCHEDULE_FILE, [])
     jobs.append(job)
     save_json(SCHEDULE_FILE, jobs)
-    return msg_redirect("Додано в розклад: " + schedule_rules.describe(job))
+    return msg_redirect(f"Додано в розклад ({account_label(acc_key)}): " + schedule_rules.describe(job))
 
 
 @app.post("/schedule/delete")
