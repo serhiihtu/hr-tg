@@ -1,3 +1,5 @@
+import persist
+persist.start()
 import asyncio
 import os
 import sys
