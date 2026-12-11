@@ -107,7 +107,8 @@ def make_unique_post_id(title: str, existing_ids: set) -> str:
 
 
 def safe_filename_part(post_id: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9а-яА-ЯіїєґІЇЄҐ_-]+", "_", post_id).strip("_") or "post"
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", (post_id or "").strip()).strip("_")
+    return (cleaned or "post")[:40]
 
 
 def get_chat_name(chat_ref) -> str:
