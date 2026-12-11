@@ -318,6 +318,8 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         cursor: pointer;
         color: #fff;
         background: #3b82f6;
+        text-decoration: none;
+        display: inline-block;
     }}
     .btn-green {{ background: #10b981; }}
     .btn-red {{ background: #ef4444; padding: 6px 10px; font-size: 12px; }}
@@ -601,22 +603,77 @@ async def main_page(request: Request, msg: str = ""):
 
 
 @app.get("/cabinet", response_class=HTMLResponse)
-async def cabinet_page(request: Request, msg: str = ""):
+async def cabinet_page(request: Request, date: str = "", msg: str = ""):
     uid = parse_cookie_user(request)
     if uid is None:
         return RedirectResponse("/login", status_code=303)
 
-    today = datetime.now().strftime("%Y-%m-%d")
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    selected_date = (date or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", selected_date):
+        selected_date = today_str
+
     history = load_data(KEY_HISTORY, [])
+    if not isinstance(history, list):
+        history = []
+
     posts = load_catalog(uid)
     jobs = load_data(KEY_SCHEDULE, [])
     res = load_data(KEY_RESULT, {})
 
-    today_runs = [h for h in history if h.get("date") == today]
-    my_today_ok = sum(h.get("ok", 0) for h in today_runs if h.get("owner_user_id") == uid)
-    all_today_ok = sum(h.get("ok", 0) for h in today_runs)
-    all_today_fail = sum(h.get("fail", 0) for h in today_runs)
-    my_total_ok = sum(h.get("ok", 0) for h in history if h.get("owner_user_id") == uid)
+    day_runs = [h for h in history if isinstance(h, dict) and h.get("date") == selected_date]
+    day_ok = sum(int(h.get("ok", 0) or 0) for h in day_runs)
+    day_fail = sum(int(h.get("fail", 0) or 0) for h in day_runs)
+    day_runs_count = len(day_runs)
+    my_total_ok = sum(
+        int(h.get("ok", 0) or 0)
+        for h in history
+        if isinstance(h, dict) and h.get("owner_user_id") == uid
+    )
+
+    available_dates = sorted(
+        {str(h.get("date")) for h in history if isinstance(h, dict) and h.get("date")},
+        reverse=True,
+    )
+    quick_chips = [
+        f'<a href="/cabinet?date={esc(today_str)}" class="btn btn-gray">Сьогодні ({esc(today_str)})</a>'
+    ]
+    for d in available_dates[:7]:
+        if d != today_str:
+            quick_chips.append(f'<a href="/cabinet?date={esc(d)}" class="btn btn-gray">{esc(d)}</a>')
+
+    run_rows = []
+    for h in reversed(day_runs):
+        run_time = esc(h.get("time") or "—")
+        run_acc = esc(account_label(h.get("account")))
+        run_ok = int(h.get("ok", 0) or 0)
+        run_fail = int(h.get("fail", 0) or 0)
+        run_posts = int(h.get("posts", 0) or 0)
+        run_chats = int(h.get("chats", 0) or 0)
+        run_rows.append(
+            f"<tr>"
+            f"<td style='padding:8px;border-bottom:1px solid #1e293b;'>{run_time}</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #1e293b;'><span class='acc-badge'>{run_acc}</span></td>"
+            f"<td style='padding:8px;border-bottom:1px solid #1e293b;'>{run_ok}</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #1e293b;'>{run_fail}</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #1e293b;'>{run_posts} постів · {run_chats} чатів</td>"
+            f"</tr>"
+        )
+
+    runs_table_html = (
+        "<table style='width:100%;border-collapse:collapse;font-size:14px;'>"
+        "<thead><tr style='text-align:left;color:#94a3b8;border-bottom:1px solid #334155;'>"
+        "<th style='padding:8px;'>Час</th>"
+        "<th style='padding:8px;'>Акаунт</th>"
+        "<th style='padding:8px;'>Успішно</th>"
+        "<th style='padding:8px;'>Помилок</th>"
+        "<th style='padding:8px;'>Обсяг</th>"
+        "</tr></thead><tbody>"
+        + "".join(run_rows)
+        + "</tbody></table>"
+        if run_rows
+        else "<p style='color:#94a3b8;margin:0;'>За обраний день відправок не було.</p>"
+    )
 
     notice_html = f'<div class="notice">✅ {esc(msg)}</div>' if msg else ""
     last_report_html = (res.get("message") if isinstance(res, dict) else "") or "Звіт по переглядах і реакціях ще не формувався. Натисніть «Оновити звіт»."
@@ -626,19 +683,28 @@ async def cabinet_page(request: Request, msg: str = ""):
     {notice_html}
 
     <div class="box">
-        <h2 style="margin-top:0;">👤 Кабінет · Статистика за день ({esc(today)})</h2>
+        <div class="row" style="justify-content:space-between;margin-bottom:12px;">
+            <h2 style="margin:0;">📅 Календар статистики ({esc(selected_date)})</h2>
+            <form method="get" action="/cabinet" class="row" style="margin:0;">
+                <input type="date" name="date" value="{esc(selected_date)}" max="{esc(today_str)}" style="width:175px;">
+                <button class="btn" type="submit">Показати</button>
+            </form>
+        </div>
+        <div class="row" style="margin-bottom:14px;">
+            {"".join(quick_chips)}
+        </div>
         <div class="stats-grid">
             <div class="stat-card">
-                <div style="color:#94a3b8;font-size:13px;">Мої відправки сьогодні</div>
-                <div class="stat-val">{my_today_ok}</div>
+                <div style="color:#94a3b8;font-size:13px;">Відправлено за день</div>
+                <div class="stat-val">{day_ok}</div>
             </div>
             <div class="stat-card">
-                <div style="color:#94a3b8;font-size:13px;">Всього відправлено сьогодні</div>
-                <div class="stat-val">{all_today_ok}</div>
+                <div style="color:#94a3b8;font-size:13px;">Помилок за день</div>
+                <div class="stat-val">{day_fail}</div>
             </div>
             <div class="stat-card">
-                <div style="color:#94a3b8;font-size:13px;">Помилок сьогодні</div>
-                <div class="stat-val">{all_today_fail}</div>
+                <div style="color:#94a3b8;font-size:13px;">Запусків за день</div>
+                <div class="stat-val">{day_runs_count}</div>
             </div>
             <div class="stat-card">
                 <div style="color:#94a3b8;font-size:13px;">Моїх відправок за весь час</div>
@@ -653,6 +719,11 @@ async def cabinet_page(request: Request, msg: str = ""):
                 <div class="stat-val">{len(jobs)}</div>
             </div>
         </div>
+    </div>
+
+    <div class="box">
+        <h3 style="margin-top:0;">🗂 Деталі відправок за {esc(selected_date)}</h3>
+        {runs_table_html}
     </div>
 
     <div class="box">
