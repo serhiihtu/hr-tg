@@ -115,4 +115,4 @@ def label(acc_id: str) -> str:
     return f"{acc_id} — {name}" if name else acc_id
 
 
-log_env()і
+log_env()
