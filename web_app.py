@@ -20,6 +20,7 @@ load_dotenv()
 
 ACCESS_PASSWORD = os.getenv("BOT_ACCESS_PASSWORD", "1234")
 SESSION_SECRET = os.getenv("WEB_SECRET", ACCESS_PASSWORD + "_hr_simple_secret")
+DEFAULT_UID = 1
 
 ACCOUNTS = [
     ("acc_1", "Акаунт 1"),
@@ -37,34 +38,8 @@ def account_label(raw: str | None) -> str:
     return ACCOUNT_TITLES.get(normalize_account(raw), "Акаунт 1")
 
 
-def _parse_users() -> dict:
-    """ALLOWED_IDS="111,222"            - ці ID заходять із загальним паролем BOT_ACCESS_PASSWORD
-    WEB_USERS="111:пароль1,222:пароль2" - особисті паролі (ID автоматично дозволені)
-    Якщо обидві змінні порожні, вхід відкритий для будь-якого ID (як раніше)."""
-    users = {}
-    for part in os.getenv("WEB_USERS", "").split(","):
-        if ":" in part:
-            uid, pw = part.split(":", 1)
-            if uid.strip().isdigit() and pw.strip():
-                users[int(uid)] = pw.strip()
-    for x in os.getenv("ALLOWED_IDS", "").split(","):
-        if x.strip().isdigit():
-            users.setdefault(int(x), None)
-    return users
-
-
-USERS = _parse_users()
-
-
-def is_allowed(uid: int) -> bool:
-    return not USERS or uid in USERS
-
-
-def password_ok(uid: int, password: str) -> bool:
-    if not is_allowed(uid):
-        return False
-    expected = (USERS.get(uid) if USERS else None) or ACCESS_PASSWORD
-    return hmac.compare_digest(password.strip().encode("utf-8"), expected.encode("utf-8"))
+def password_ok(password: str) -> bool:
+    return hmac.compare_digest(password.strip().encode("utf-8"), ACCESS_PASSWORD.encode("utf-8"))
 
 
 CHATS_FILE = "chats.json"
@@ -94,21 +69,19 @@ def save_json(path: str, data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def make_cookie_token(user_id: int) -> str:
-    sig = hmac.new(SESSION_SECRET.encode("utf-8"), str(user_id).encode("utf-8"), hashlib.sha256).hexdigest()[:24]
-    return f"{user_id}:{sig}"
+def make_cookie_token() -> str:
+    sig = hmac.new(SESSION_SECRET.encode("utf-8"), b"hr_password_auth", hashlib.sha256).hexdigest()[:24]
+    return f"ok:{sig}"
 
 
 def parse_cookie_user(request: Request) -> int | None:
     token = request.cookies.get("hr_auth")
     if not token or ":" not in token:
         return None
-    uid_str, sig = token.split(":", 1)
-    if not uid_str.isdigit():
-        return None
-    expected = make_cookie_token(int(uid_str)).split(":", 1)[1]
-    if hmac.compare_digest(sig, expected) and is_allowed(int(uid_str)):
-        return int(uid_str)
+    prefix, sig = token.split(":", 1)
+    expected = make_cookie_token().split(":", 1)[1]
+    if prefix == "ok" and hmac.compare_digest(sig, expected):
+        return DEFAULT_UID
     return None
 
 
@@ -262,7 +235,7 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
                 <a href="/" class="{m_cls}">🖼 Головна</a>
                 <a href="/cabinet" class="{c_cls}">👤 Кабінет і Звіт</a>
             </div>
-            <div>ID: <code>{uid}</code> · <a href="/logout" class="link-out">Вийти</a></div>
+            <div><a href="/logout" class="link-out">Вийти</a></div>
         </div>
         """
     return f"""<!DOCTYPE html>
@@ -413,12 +386,11 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
 async def login_page(err: str = ""):
     err_box = f'<p style="color:#fca5a5;">{esc(err)}</p>' if err else ""
     return page_html(f"""
-    <div class="box" style="max-width:400px;margin:60px auto;">
-        <h2 style="margin-top:0;">Вхід</h2>
+    <div class="box" style="max-width:380px;margin:70px auto;">
+        <h2 style="margin-top:0;">Вхід у панель</h2>
         {err_box}
         <form method="post" action="/login">
-            <p><label>Ваш Telegram ID</label><input type="number" name="user_id" required></p>
-            <p><label>Пароль</label><input type="password" name="password" required></p>
+            <p><label>Пароль</label><input type="password" name="password" autofocus required></p>
             <button class="btn" type="submit" style="width:100%;">Увійти</button>
         </form>
     </div>
@@ -426,12 +398,12 @@ async def login_page(err: str = ""):
 
 
 @app.post("/login")
-async def login_submit(user_id: int = Form(...), password: str = Form(...)):
-    if not password_ok(user_id, password):
-        return RedirectResponse("/login?err=Невірний+ID+або+пароль", status_code=303)
-    user_catalog_path(user_id)
+async def login_submit(password: str = Form(...)):
+    if not password_ok(password):
+        return RedirectResponse("/login?err=Невірний+пароль", status_code=303)
+    user_catalog_path(DEFAULT_UID)
     resp = RedirectResponse("/", status_code=303)
-    resp.set_cookie("hr_auth", make_cookie_token(user_id), httponly=True, max_age=60 * 60 * 24 * 30)
+    resp.set_cookie("hr_auth", make_cookie_token(), httponly=True, max_age=60 * 60 * 24 * 30)
     return resp
 
 
@@ -658,7 +630,6 @@ async def cabinet_page(request: Request, msg: str = ""):
 
     <div class="box">
         <h2 style="margin-top:0;">👤 Кабінет · Статистика за день ({esc(today)})</h2>
-        <p style="color:#94a3b8;margin-top:0;">Ваш ID: <code>{uid}</code></p>
         <div class="stats-grid">
             <div class="stat-card">
                 <div style="color:#94a3b8;font-size:13px;">Мої відправки сьогодні</div>
