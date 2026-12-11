@@ -1,9 +1,8 @@
+import asyncio
 import hashlib
 import hmac
-import json
 import os
 import re
-import shutil
 from datetime import datetime
 from typing import List
 from urllib.parse import quote_plus
@@ -12,7 +11,9 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Form, UploadFile, File
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
 
+import accounts
 import schedule_rules
+import supabase_store as store
 
 
 load_dotenv()
@@ -20,26 +21,36 @@ load_dotenv()
 
 ACCESS_PASSWORD = os.getenv("BOT_ACCESS_PASSWORD", "1234")
 SESSION_SECRET = os.getenv("WEB_SECRET", ACCESS_PASSWORD + "_hr_simple_secret")
-DEFAULT_UID = 1
-
-ACCOUNTS = [
-    ("acc_1", "Акаунт 1"),
-    ("acc_2", "Акаунт 2"),
-]
-ACCOUNT_TITLES = dict(ACCOUNTS)
 
 
-def normalize_account(raw: str | None) -> str:
-    val = (raw or "").strip()
-    return val if val in ACCOUNT_TITLES else "acc_1"
+def _parse_users() -> dict:
+    """ALLOWED_IDS="111,222"            - ці ID заходять із загальним паролем BOT_ACCESS_PASSWORD
+    WEB_USERS="111:пароль1,222:пароль2" - особисті паролі (ID автоматично дозволені)
+    Якщо обидві змінні порожні, вхід відкритий для будь-якого ID (як раніше)."""
+    users = {}
+    for part in os.getenv("WEB_USERS", "").split(","):
+        if ":" in part:
+            uid, pw = part.split(":", 1)
+            if uid.strip().isdigit() and pw.strip():
+                users[int(uid)] = pw.strip()
+    for x in os.getenv("ALLOWED_IDS", "").split(","):
+        if x.strip().isdigit():
+            users.setdefault(int(x), None)
+    return users
 
 
-def account_label(raw: str | None) -> str:
-    return ACCOUNT_TITLES.get(normalize_account(raw), "Акаунт 1")
+USERS = _parse_users()
 
 
-def password_ok(password: str) -> bool:
-    return hmac.compare_digest(password.strip().encode("utf-8"), ACCESS_PASSWORD.encode("utf-8"))
+def is_allowed(uid: int) -> bool:
+    return not USERS or uid in USERS
+
+
+def password_ok(uid: int, password: str) -> bool:
+    if not is_allowed(uid):
+        return False
+    expected = (USERS.get(uid) if USERS else None) or ACCESS_PASSWORD
+    return hmac.compare_digest(password.strip().encode("utf-8"), expected.encode("utf-8"))
 
 
 CHATS_FILE = "chats.json"
@@ -52,36 +63,29 @@ RESULT_FILE = "bot_result.json"
 
 app = FastAPI(title="HR Відправка")
 
+# Читання/запис JSON іде через supabase_store: база для чатів, розкладу, каталогів, історії;
+# решта файлів (черга команд) лишається локальною.
+load_json = store.load_json
+save_json = store.save_json
 
-def load_json(path: str, default):
-    if not os.path.exists(path):
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(default, f, ensure_ascii=False, indent=2)
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return default
+store.log_status()
 
 
-def save_json(path: str, data):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-
-def make_cookie_token() -> str:
-    sig = hmac.new(SESSION_SECRET.encode("utf-8"), b"hr_password_auth", hashlib.sha256).hexdigest()[:24]
-    return f"ok:{sig}"
+def make_cookie_token(user_id: int) -> str:
+    sig = hmac.new(SESSION_SECRET.encode("utf-8"), str(user_id).encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    return f"{user_id}:{sig}"
 
 
 def parse_cookie_user(request: Request) -> int | None:
     token = request.cookies.get("hr_auth")
     if not token or ":" not in token:
         return None
-    prefix, sig = token.split(":", 1)
-    expected = make_cookie_token().split(":", 1)[1]
-    if prefix == "ok" and hmac.compare_digest(sig, expected):
-        return DEFAULT_UID
+    uid_str, sig = token.split(":", 1)
+    if not uid_str.isdigit():
+        return None
+    expected = make_cookie_token(int(uid_str)).split(":", 1)[1]
+    if hmac.compare_digest(sig, expected) and is_allowed(int(uid_str)):
+        return int(uid_str)
     return None
 
 
@@ -91,22 +95,21 @@ def user_images_dir(user_id: int) -> str:
     return path
 
 
-def user_catalog_path(user_id: int) -> str:
-    p = f"catalog_{user_id}.json"
-    if not os.path.exists(p):
-        if os.path.exists("catalog.json"):
-            shutil.copyfile("catalog.json", p)
-        else:
-            save_json(p, [])
-    return p
+def ensure_catalog(user_id: int) -> str:
+    """Ім'я каталогу користувача; якщо його ще немає, створює з catalog.json або порожній."""
+    name = f"catalog_{user_id}.json"
+    if not store.exists(name):
+        base = store.load_json("catalog.json", []) if os.path.exists("catalog.json") else []
+        store.save_json(name, base)
+    return name
 
 
 def load_catalog(user_id: int):
-    return load_json(user_catalog_path(user_id), [])
+    return load_json(ensure_catalog(user_id), [])
 
 
 def save_catalog(user_id: int, items):
-    save_json(user_catalog_path(user_id), items)
+    save_json(f"catalog_{user_id}.json", items)
 
 
 def make_unique_post_id(title: str, existing_ids: set) -> str:
@@ -179,6 +182,21 @@ def msg_redirect(text: str) -> RedirectResponse:
     return RedirectResponse("/?msg=" + quote_plus(text), status_code=303)
 
 
+def available_accounts() -> list:
+    """Імена акаунтів зі змінних середовища (без значень сесій). Якщо жодного не знайдено, лишається main."""
+    return accounts.account_ids() or ["main"]
+
+
+def image_src(uid: int, image: str) -> str:
+    """Посилання на картинку: хмарне (Supabase) або локальне через /media."""
+    image = (image or "").strip()
+    if image.startswith(("http://", "https://")):
+        return image
+    fname = os.path.basename(image)
+    return f"/media/{uid}/{fname}" if fname else ""
+
+
+# Скрипт «Вибрати всі» для списків картинок і чатів (звичайний рядок, не f-рядок)
 SELECT_ALL_JS = """<script>
 (function () {
   function boxes(name) {
@@ -235,7 +253,7 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
                 <a href="/" class="{m_cls}">🖼 Головна</a>
                 <a href="/cabinet" class="{c_cls}">👤 Кабінет і Звіт</a>
             </div>
-            <div><a href="/logout" class="link-out">Вийти</a></div>
+            <div>ID: <code>{uid}</code> · <a href="/logout" class="link-out">Вийти</a></div>
         </div>
         """
     return f"""<!DOCTYPE html>
@@ -345,16 +363,6 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
         padding: 10px 12px;
         margin-bottom: 8px;
     }}
-    .acc-badge {{
-        display: inline-block;
-        background: #1d4ed8;
-        color: #eff6ff;
-        border-radius: 6px;
-        padding: 2px 8px;
-        font-size: 12px;
-        font-weight: 600;
-        margin-right: 6px;
-    }}
     .stats-grid {{
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
@@ -386,11 +394,12 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
 async def login_page(err: str = ""):
     err_box = f'<p style="color:#fca5a5;">{esc(err)}</p>' if err else ""
     return page_html(f"""
-    <div class="box" style="max-width:380px;margin:70px auto;">
-        <h2 style="margin-top:0;">Вхід у панель</h2>
+    <div class="box" style="max-width:400px;margin:60px auto;">
+        <h2 style="margin-top:0;">Вхід</h2>
         {err_box}
         <form method="post" action="/login">
-            <p><label>Пароль</label><input type="password" name="password" autofocus required></p>
+            <p><label>Ваш Telegram ID</label><input type="number" name="user_id" required></p>
+            <p><label>Пароль</label><input type="password" name="password" required></p>
             <button class="btn" type="submit" style="width:100%;">Увійти</button>
         </form>
     </div>
@@ -398,12 +407,12 @@ async def login_page(err: str = ""):
 
 
 @app.post("/login")
-async def login_submit(password: str = Form(...)):
-    if not password_ok(password):
-        return RedirectResponse("/login?err=Невірний+пароль", status_code=303)
-    user_catalog_path(DEFAULT_UID)
+async def login_submit(user_id: int = Form(...), password: str = Form(...)):
+    if not password_ok(user_id, password):
+        return RedirectResponse("/login?err=Невірний+ID+або+пароль", status_code=303)
+    ensure_catalog(user_id)
     resp = RedirectResponse("/", status_code=303)
-    resp.set_cookie("hr_auth", make_cookie_token(), httponly=True, max_age=60 * 60 * 24 * 30)
+    resp.set_cookie("hr_auth", make_cookie_token(user_id), httponly=True, max_age=60 * 60 * 24 * 30)
     return resp
 
 
@@ -424,15 +433,17 @@ async def main_page(request: Request, msg: str = ""):
     chats = load_json(CHATS_FILE, [])
     jobs = load_json(SCHEDULE_FILE, [])
     res = load_json(RESULT_FILE, {})
+    acc_ids = available_accounts()
 
     notice_html = f'<div class="notice">✅ {esc(msg)}</div>' if msg else ""
+    storage_box = f'<div style="font-size:12px;color:#94a3b8;margin-bottom:12px;">{esc(store.status_line())}</div>'
 
     post_cards = []
     for p in posts:
         pid = p["id"]
         txt = (p.get("text") or "").strip()
-        fname = os.path.basename(p.get("image") or "")
-        img_tag = f'<img src="/media/{uid}/{esc(fname)}" alt="">' if fname else ""
+        src = image_src(uid, p.get("image") or "")
+        img_tag = f'<img src="{esc(src)}" alt="">' if src else ""
         post_cards.append(f"""
         <div class="pick-card">
             <input type="checkbox" name="posts" value="{esc(pid)}" form="actionForm" style="transform:scale(1.25);">
@@ -482,27 +493,26 @@ async def main_page(request: Request, msg: str = ""):
         for i in range(len(chats))
     )
 
+    account_options = "".join(
+        f'<option value="{esc(a)}">{esc(accounts.label(a))}</option>' for a in acc_ids
+    )
+
     job_items = []
     for idx, j in enumerate(jobs):
         c_names = ", ".join(get_chat_name(x) for x in j.get("chats", []))
         p_names = ", ".join(j.get("posts", []))
-        acc_txt = account_label(j.get("account"))
+        acc_name = j.get("account") or "main"
         job_items.append(f"""
         <div class="sched-row">
             <div>
-                <span class="acc-badge">{esc(acc_txt)}</span>
                 <strong>⏰ {esc(schedule_rules.describe(j))}</strong> →
                 <span>Пости: <strong>{esc(p_names)}</strong></span> ·
-                <span>Чати: <strong>{esc(c_names)}</strong></span>
+                <span>Чати: <strong>{esc(c_names)}</strong></span> ·
+                <span>Акаунт: <strong>{esc(acc_name)}</strong></span>
             </div>
             <button class="btn btn-red" type="submit" form="delJobForm" name="idx" value="{idx}">Видалити</button>
         </div>
         """)
-
-    account_options = "".join(
-        f'<option value="{esc(k)}">{esc(label)}</option>'
-        for k, label in ACCOUNTS
-    )
 
     last_status = res.get("message", "")
     status_box = f'<div class="box" style="font-size:14px;"><strong>Останнє сповіщення:</strong> {last_status}</div>' if last_status else ""
@@ -510,6 +520,7 @@ async def main_page(request: Request, msg: str = ""):
     return page_html(f"""
     {notice_html}
     {status_box}
+    {storage_box}
 
     <form id="delPostForm" method="post" action="/post/delete" style="display:none;"></form>
     <form id="delJobForm" method="post" action="/schedule/delete" style="display:none;"></form>
@@ -560,18 +571,16 @@ async def main_page(request: Request, msg: str = ""):
         </div>
 
         <div class="box">
-            <h3 style="margin-top:0;">⚡ 3. Обери акаунт і відправ або постав у розклад</h3>
+            <h3 style="margin-top:0;">⚡ 3. Відправити одразу або поставити в розклад</h3>
             <div class="row" style="margin-bottom:12px;">
-                <label style="display:flex;align-items:center;gap:8px;">
-                    <span>Акаунт відправки:</span>
-                    <select name="account" style="width:190px;">
-                        {account_options}
-                    </select>
-                </label>
+                <label for="account_sel" style="color:#cbd5e1;">📤 З якого акаунта відправляти:</label>
+                <select name="account" id="account_sel" style="max-width:320px;">{account_options}</select>
+            </div>
+            <div class="row" style="margin-bottom:12px;">
                 <button class="btn btn-green" type="submit" name="mode" value="now">🚀 Відправити зараз</button>
             </div>
             <div style="border-top:1px solid #334155;padding-top:12px;">
-                <div style="color:#94a3b8;margin-bottom:8px;">Розклад (час за Києвом, піде з обраного вище акаунта):</div>
+                <div style="color:#94a3b8;margin-bottom:8px;">Розклад (час за Києвом):</div>
                 <div class="row" style="margin-bottom:8px;">
                     <label><input type="radio" name="sched_mode" value="daily" checked> Щодня</label>
                     <label><input type="radio" name="sched_mode" value="days"> У вибрані дні тижня</label>
@@ -630,6 +639,7 @@ async def cabinet_page(request: Request, msg: str = ""):
 
     <div class="box">
         <h2 style="margin-top:0;">👤 Кабінет · Статистика за день ({esc(today)})</h2>
+        <p style="color:#94a3b8;margin-top:0;">Ваш ID: <code>{uid}</code></p>
         <div class="stats-grid">
             <div class="stat-card">
                 <div style="color:#94a3b8;font-size:13px;">Мої відправки сьогодні</div>
@@ -694,17 +704,39 @@ async def post_add(
     uid = parse_cookie_user(request)
     if uid is None:
         return RedirectResponse("/login", status_code=303)
+    data = await photo.read()
+    if not data:
+        return msg_redirect("Порожній файл картинки")
+
     items = load_catalog(uid)
     existing_ids = {x["id"] for x in items}
     post_id = make_unique_post_id(title, existing_ids)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    fname = f"{safe_filename_part(post_id)}_{stamp}.jpg"
-    rel_path = os.path.join(user_images_dir(uid), fname).replace("\\", "/")
-    with open(rel_path, "wb") as f:
-        f.write(await photo.read())
-    items.append({"id": post_id, "image": rel_path, "text": text.strip()})
+    ext, ctype = store.sniff_image(data)
+    item = {"id": post_id, "text": text.strip()}
+    note = ""
+
+    if store.storage_enabled():
+        key = store.new_image_key(uid, ext)
+        try:
+            url = await asyncio.to_thread(store.upload_image, key, data, ctype)
+            item["image"] = url
+            item["image_key"] = key
+        except Exception as e:
+            note = f" УВАГА: у хмару не збережено ({str(e)[:120]}). Картинка лише локальна й зникне після деплою."
+
+    if "image" not in item:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        fname = f"{safe_filename_part(post_id)}_{stamp}.{ext}"
+        rel_path = os.path.join(user_images_dir(uid), fname).replace("\\", "/")
+        with open(rel_path, "wb") as f:
+            f.write(data)
+        item["image"] = rel_path
+        if not note and not store.storage_enabled():
+            note = " УВАГА: хмара картинок не налаштована, картинка зникне після деплою."
+
+    items.append(item)
     save_catalog(uid, items)
-    return RedirectResponse("/?msg=Картинку+додано", status_code=303)
+    return msg_redirect("Картинку додано." + note)
 
 
 @app.post("/post/delete")
@@ -712,8 +744,23 @@ async def post_delete(request: Request, post_id: str = Form(...)):
     uid = parse_cookie_user(request)
     if uid is None:
         return RedirectResponse("/login", status_code=303)
-    items = [x for x in load_catalog(uid) if x["id"] != post_id]
-    save_catalog(uid, items)
+    items = load_catalog(uid)
+    target = next((x for x in items if x["id"] == post_id), None)
+    save_catalog(uid, [x for x in items if x["id"] != post_id])
+
+    if target:
+        key = target.get("image_key")
+        image = (target.get("image") or "").strip()
+        if key and store.storage_enabled():
+            try:
+                await asyncio.to_thread(store.delete_image, key)
+            except Exception as e:
+                print(f"[web] Не вдалося видалити {key} із хмари: {e}", flush=True)
+        elif image and not image.startswith(("http://", "https://")) and os.path.exists(image):
+            try:
+                os.remove(image)
+            except OSError:
+                pass
     return RedirectResponse("/?msg=Видалено", status_code=303)
 
 
@@ -765,6 +812,7 @@ async def chat_delete(request: Request, chat_key: str = Form(...)):
         labels.pop(chat_key)
         save_json(LABELS_FILE, labels)
 
+    # прибрати чат із розкладу; правила без чатів видаляються
     jobs, kept, dropped = load_json(SCHEDULE_FILE, []), [], 0
     for j in jobs:
         j["chats"] = [x for x in j.get("chats", []) if str(x) != chat_key]
@@ -828,7 +876,7 @@ async def chat_sync(request: Request):
 async def send_or_schedule(
     request: Request,
     mode: str = Form("now"),
-    account: str = Form("acc_1"),
+    account: str = Form("main"),
     sched_mode: str = Form("daily"),
     time_str: str = Form("10:00"),
     date_str: str = Form(""),
@@ -842,21 +890,22 @@ async def send_or_schedule(
     if not posts or not chats:
         return RedirectResponse("/?msg=Обери+хоча+б+одну+картинку+і+один+чат", status_code=303)
 
-    acc_key = normalize_account(account)
+    account = (account or "main").strip() or "main"
+    if account not in available_accounts():
+        return msg_redirect(f"Невідомий акаунт: {account}")
 
     if mode == "now":
-        push_command("send_custom", owner_user_id=uid, extra={"chats": chats, "posts": posts, "account": acc_key})
-        return RedirectResponse("/?msg=Відправку+запущено+(" + quote_plus(account_label(acc_key)) + ")", status_code=303)
+        push_command("send_custom", owner_user_id=uid, extra={"chats": chats, "posts": posts, "account": account})
+        return msg_redirect(f"Відправку запущено з акаунта {account}")
 
     try:
-        job = schedule_rules.build_job(uid, sched_mode, time_str, days, date_str, posts, chats)
+        job = schedule_rules.build_job(uid, sched_mode, time_str, days, date_str, posts, chats, account=account)
     except ValueError as e:
         return msg_redirect(str(e))
-    job["account"] = acc_key
     jobs = load_json(SCHEDULE_FILE, [])
     jobs.append(job)
     save_json(SCHEDULE_FILE, jobs)
-    return msg_redirect(f"Додано в розклад ({account_label(acc_key)}): " + schedule_rules.describe(job))
+    return msg_redirect(f"Додано в розклад: {schedule_rules.describe(job)} (акаунт {account})")
 
 
 @app.post("/schedule/delete")
