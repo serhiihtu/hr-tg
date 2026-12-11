@@ -3,6 +3,8 @@ import hashlib
 import hmac
 import os
 import re
+import time
+import traceback
 from datetime import datetime
 from typing import List
 from urllib.parse import quote_plus
@@ -23,34 +25,75 @@ ACCESS_PASSWORD = os.getenv("BOT_ACCESS_PASSWORD", "1234")
 SESSION_SECRET = os.getenv("WEB_SECRET", ACCESS_PASSWORD + "_hr_simple_secret")
 
 
-def _parse_users() -> dict:
-    """ALLOWED_IDS="111,222"            - ці ID заходять із загальним паролем BOT_ACCESS_PASSWORD
-    WEB_USERS="111:пароль1,222:пароль2" - особисті паролі (ID автоматично дозволені)
-    Якщо обидві змінні порожні, вхід відкритий для будь-якого ID (як раніше)."""
-    users = {}
-    for part in os.getenv("WEB_USERS", "").split(","):
+def _owner_id() -> int:
+    """Номер робочого простору (під ним зберігаються картинки й розклад). Для збереження наявних даних
+    вкажіть тут той самий ID, під яким ви раніше заходили (змінна WEB_OWNER_ID)."""
+    raw = (os.getenv("WEB_OWNER_ID") or "1").strip()
+    return int(raw) if raw.isdigit() else 1
+
+
+def _parse_passwords() -> dict:
+    """{пароль: номер робочого простору}.
+    BOT_ACCESS_PASSWORD         -> простір WEB_OWNER_ID (основний пароль)
+    WEB_PASSWORDS="пароль2:5"   -> необов'язково: додаткові паролі з окремими просторами (картинки не спільні)"""
+    spaces = {}
+    for part in os.getenv("WEB_PASSWORDS", "").split(","):
         if ":" in part:
-            uid, pw = part.split(":", 1)
-            if uid.strip().isdigit() and pw.strip():
-                users[int(uid)] = pw.strip()
-    for x in os.getenv("ALLOWED_IDS", "").split(","):
-        if x.strip().isdigit():
-            users.setdefault(int(x), None)
-    return users
+            pw, wid = part.rsplit(":", 1)
+            if pw.strip() and wid.strip().isdigit():
+                spaces[pw.strip()] = int(wid)
+    if ACCESS_PASSWORD:
+        spaces[ACCESS_PASSWORD] = _owner_id()
+    return spaces
 
 
-USERS = _parse_users()
+PASSWORDS = _parse_passwords()
+VALID_SPACES = set(PASSWORDS.values())
 
 
 def is_allowed(uid: int) -> bool:
-    return not USERS or uid in USERS
+    return uid in VALID_SPACES
 
 
-def password_ok(uid: int, password: str) -> bool:
-    if not is_allowed(uid):
+def workspace_for_password(password: str):
+    """Номер простору за паролем або None. Усі паролі перевіряються без раннього виходу."""
+    pw = (password or "").strip().encode("utf-8")
+    found = None
+    for known, wid in PASSWORDS.items():
+        if hmac.compare_digest(pw, known.encode("utf-8")):
+            found = wid
+    return found
+
+
+# Захист від підбору пароля: після MAX_FAILS помилок з однієї адреси вхід блокується на LOCK_SEC секунд
+MAX_FAILS = 5
+LOCK_SEC = 300
+_FAILS = {}  # ip -> (кількість помилок, час першої)
+
+
+def client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "?"
+
+
+def is_locked(ip: str) -> bool:
+    rec = _FAILS.get(ip)
+    if not rec:
         return False
-    expected = (USERS.get(uid) if USERS else None) or ACCESS_PASSWORD
-    return hmac.compare_digest(password.strip().encode("utf-8"), expected.encode("utf-8"))
+    count, first = rec
+    if time.time() - first > LOCK_SEC:
+        _FAILS.pop(ip, None)
+        return False
+    return count >= MAX_FAILS
+
+
+def register_fail(ip: str):
+    count, first = _FAILS.get(ip, (0, time.time()))
+    if time.time() - first > LOCK_SEC:
+        count, first = 0, time.time()
+    _FAILS[ip] = (count + 1, first)
 
 
 CHATS_FILE = "chats.json"
@@ -182,6 +225,14 @@ def msg_redirect(text: str) -> RedirectResponse:
     return RedirectResponse("/?msg=" + quote_plus(text), status_code=303)
 
 
+def safe_describe(job) -> str:
+    """Опис розкладу, який не валить сторінку навіть для пошкодженого запису."""
+    try:
+        return schedule_rules.describe(job)
+    except Exception:
+        return "розклад (не вдалося прочитати)"
+
+
 def available_accounts() -> list:
     """Імена акаунтів зі змінних середовища (без значень сесій). Якщо жодного не знайдено, лишається main."""
     return accounts.account_ids() or ["main"]
@@ -253,7 +304,7 @@ def page_html(content: str, uid: int | None = None, active: str = "main") -> str
                 <a href="/" class="{m_cls}">🖼 Головна</a>
                 <a href="/cabinet" class="{c_cls}">👤 Кабінет і Звіт</a>
             </div>
-            <div>ID: <code>{uid}</code> · <a href="/logout" class="link-out">Вийти</a></div>
+            <div><a href="/logout" class="link-out">Вийти</a></div>
         </div>
         """
     return f"""<!DOCTYPE html>
@@ -398,8 +449,7 @@ async def login_page(err: str = ""):
         <h2 style="margin-top:0;">Вхід</h2>
         {err_box}
         <form method="post" action="/login">
-            <p><label>Ваш Telegram ID</label><input type="number" name="user_id" required></p>
-            <p><label>Пароль</label><input type="password" name="password" required></p>
+            <p><label>Пароль</label><input type="password" name="password" required autofocus></p>
             <button class="btn" type="submit" style="width:100%;">Увійти</button>
         </form>
     </div>
@@ -407,12 +457,19 @@ async def login_page(err: str = ""):
 
 
 @app.post("/login")
-async def login_submit(user_id: int = Form(...), password: str = Form(...)):
-    if not password_ok(user_id, password):
-        return RedirectResponse("/login?err=Невірний+ID+або+пароль", status_code=303)
+async def login_submit(request: Request, password: str = Form(...)):
+    ip = client_ip(request)
+    if is_locked(ip):
+        return RedirectResponse("/login?err=Забагато+невдалих+спроб.+Зачекайте+5+хвилин", status_code=303)
+    user_id = workspace_for_password(password)
+    if user_id is None:
+        register_fail(ip)
+        return RedirectResponse("/login?err=Невірний+пароль", status_code=303)
+    _FAILS.pop(ip, None)
     ensure_catalog(user_id)
     resp = RedirectResponse("/", status_code=303)
-    resp.set_cookie("hr_auth", make_cookie_token(user_id), httponly=True, max_age=60 * 60 * 24 * 30)
+    resp.set_cookie("hr_auth", make_cookie_token(user_id), httponly=True, samesite="lax",
+                    max_age=60 * 60 * 24 * 30)
     return resp
 
 
@@ -499,13 +556,15 @@ async def main_page(request: Request, msg: str = ""):
 
     job_items = []
     for idx, j in enumerate(jobs):
+        if not isinstance(j, dict):
+            continue
         c_names = ", ".join(get_chat_name(x) for x in j.get("chats", []))
-        p_names = ", ".join(j.get("posts", []))
+        p_names = ", ".join(str(x) for x in j.get("posts", []))
         acc_name = j.get("account") or "main"
         job_items.append(f"""
         <div class="sched-row">
             <div>
-                <strong>⏰ {esc(schedule_rules.describe(j))}</strong> →
+                <strong>⏰ {esc(safe_describe(j))}</strong> →
                 <span>Пости: <strong>{esc(p_names)}</strong></span> ·
                 <span>Чати: <strong>{esc(c_names)}</strong></span> ·
                 <span>Акаунт: <strong>{esc(acc_name)}</strong></span>
@@ -639,7 +698,6 @@ async def cabinet_page(request: Request, msg: str = ""):
 
     <div class="box">
         <h2 style="margin-top:0;">👤 Кабінет · Статистика за день ({esc(today)})</h2>
-        <p style="color:#94a3b8;margin-top:0;">Ваш ID: <code>{uid}</code></p>
         <div class="stats-grid">
             <div class="stat-card">
                 <div style="color:#94a3b8;font-size:13px;">Мої відправки сьогодні</div>
@@ -815,6 +873,8 @@ async def chat_delete(request: Request, chat_key: str = Form(...)):
     # прибрати чат із розкладу; правила без чатів видаляються
     jobs, kept, dropped = load_json(SCHEDULE_FILE, []), [], 0
     for j in jobs:
+        if not isinstance(j, dict):
+            continue
         j["chats"] = [x for x in j.get("chats", []) if str(x) != chat_key]
         if j["chats"]:
             kept.append(j)
@@ -852,6 +912,8 @@ async def chat_edit_id(request: Request, old_key: str = Form(...), new_id: str =
 
     jobs = load_json(SCHEDULE_FILE, [])
     for j in jobs:
+        if not isinstance(j, dict):
+            continue
         out = []
         for x in j.get("chats", []):
             v = new_key if str(x) == old_key else str(x)
@@ -902,10 +964,21 @@ async def send_or_schedule(
         job = schedule_rules.build_job(uid, sched_mode, time_str, days, date_str, posts, chats, account=account)
     except ValueError as e:
         return msg_redirect(str(e))
-    jobs = load_json(SCHEDULE_FILE, [])
-    jobs.append(job)
-    save_json(SCHEDULE_FILE, jobs)
-    return msg_redirect(f"Додано в розклад: {schedule_rules.describe(job)} (акаунт {account})")
+    except TypeError:
+        traceback.print_exc()
+        return msg_redirect("ПОМИЛКА: на сервері стара версія schedule_rules.py. Замініть файл і зробіть деплой.")
+    except Exception as e:
+        traceback.print_exc()
+        return msg_redirect(f"Помилка розкладу: {type(e).__name__}: {e}")
+
+    try:
+        jobs = load_json(SCHEDULE_FILE, [])
+        jobs.append(job)
+        save_json(SCHEDULE_FILE, jobs)
+        return msg_redirect(f"Додано в розклад: {schedule_rules.describe(job)} (акаунт {account})")
+    except Exception as e:
+        traceback.print_exc()
+        return msg_redirect(f"Помилка збереження розкладу: {type(e).__name__}: {e}")
 
 
 @app.post("/schedule/delete")
